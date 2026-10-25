@@ -423,6 +423,7 @@ def send_message(host: str, port: int, msg: dict, timeout=5) -> dict:
 
 # ---------- daftar peer ----------
 
+# Format peer 'host:port'. rsplit(':', 1) memecah dari ':' paling kanan sehingga port selalu bagian terakhir.
 def parse_satu_peer(teks):
     pesan = f"Format peer salah: '{teks}' (harus host:port, contoh 192.168.1.5:9001)"
     try:
@@ -435,6 +436,7 @@ def parse_satu_peer(teks):
     return (host, port)
 
 
+# Ubah daftar teks --peers menjadi daftar tuple (host, port). Format salah menghentikan program sejak awal.
 def parse_peers(peer_args):
     peers = []
     for p in peer_args or []:
@@ -465,7 +467,9 @@ def kelola_peer(peers, ledger, owned_authors):
                 print("Peer sudah ada.")
                 return
             peers.append(peer)
+        # Peer baru langsung disinkronkan: public key, rantai, dan pool saling ditukar.
         sinkron_peer(peer[0], peer[1], ledger, owned_authors)
+    # Menghapus peer hanya memutus hubungan KELUAR dari node ini; peer lain masih bisa menghubungi node ini.
     elif aksi == "h":
         if not peers:
             return
@@ -483,6 +487,7 @@ def kelola_peer(peers, ledger, owned_authors):
 def kirim_keys_ke_peer(host, port, owned_authors):
     """Kirim public key tiap author milik node ini ke satu peer."""
     for author in owned_authors:
+        # Hanya PUBLIC key yang dikirim ke peer; private key tidak pernah meninggalkan node.
         _, public_key = get_or_create_author(author)
         payload = {"type": "REGISTER_AUTHOR", "author": author,
                    "public_key_pem": public_key_to_pem(public_key)}
@@ -493,6 +498,7 @@ def kirim_keys_ke_peer(host, port, owned_authors):
 
 def tarik_keys(host, port) -> int:
     """Ambil public key yang dikenal peer. Return jumlah key baru."""
+    # Kebalikan kirim_keys_ke_peer: minta semua public key yang dikenal peer lalu daftarkan di sini.
     reply = send_message(host, port, {"type": "GET_KEYS"})
     keys = reply.get("keys")
     if reply.get("type") != "KEYS" or not isinstance(keys, dict):
@@ -500,6 +506,7 @@ def tarik_keys(host, port) -> int:
     baru = 0
     for author, pem in keys.items():
         ok, alasan = daftarkan_key(author, pem)
+        # Hanya key yang benar-benar baru yang dihitung; key yang sudah ada dan berbeda ditolak daftarkan_key.
         if ok and alasan == "terdaftar":
             baru += 1
         elif not ok:
@@ -507,6 +514,8 @@ def tarik_keys(host, port) -> int:
     return baru
 
 
+# Mengembalikan SALINAN daftar peer di bawah lock, supaya perulangan siaran tetap aman walau thread lain
+# menambah atau menghapus peer pada saat yang sama.
 def _daftar_peer(peers):
     with PEER_LOCK:
         return list(peers or [])
@@ -517,14 +526,17 @@ def broadcast_transaction(tx, peers, ledger, owned_authors):
     perlu meneruskan lagi). Peer yang belum mengenal key pengirim memicu sinkron."""
     for h, p in _daftar_peer(peers):
         try:
+            # relay=False: peer penerima cukup menyimpan ke pool-nya dan tidak meneruskan lagi (tidak ada gossip).
             r = send_message(h, p, {"type": "ADD_TX", "transaction": tx, "relay": False})
         except OSError as e:
+            # Peer mati atau tidak terjangkau tidak menghentikan siaran ke peer lain (lanjut ke peer berikutnya).
             print(f"[BROADCAST] transaksi {tx['tx_id'][:12]} -> {h}:{p} GAGAL ({e})")
             continue
         if r.get("type") == "OK":
             ket = "baru" if r.get("created") else "sudah ada"
             print(f"[BROADCAST] transaksi {tx['tx_id'][:12]} -> {h}:{p}: OK ({ket})")
         elif r.get("perlu_sinkron"):
+            # Peer menolak karena belum mengenal key pengirim: tukar key dan rantai lewat sinkron_peer.
             print(f"[BROADCAST] transaksi {tx['tx_id'][:12]} -> {h}:{p}: peer belum mengenal key -> sinkron")
             sinkron_peer(h, p, ledger, owned_authors)
         else:
@@ -536,6 +548,7 @@ def broadcast_block(blk_dict, ledger, peers, owned_authors):
     (block tidak menyambung / fork / key belum dikenal), jalankan sinkron dua arah."""
     for h, p in _daftar_peer(peers):
         try:
+            # Balasan peer menentukan langkah berikutnya: OK (diterima), perlu_sinkron, atau ditolak.
             r = send_message(h, p, {"type": "NEW_BLOCK", "block": blk_dict})
         except OSError as e:
             print(f"[BROADCAST] block #{blk_dict['index']} -> {h}:{p} GAGAL ({e})")
@@ -543,6 +556,7 @@ def broadcast_block(blk_dict, ledger, peers, owned_authors):
         if r.get("type") == "OK":
             print(f"[BROADCAST] block #{blk_dict['index']} -> {h}:{p}: DITERIMA ({r.get('status')})")
         elif r.get("perlu_sinkron"):
+            # perlu_sinkron: block tidak menyambung ke ujung rantai peer (tertinggal atau bercabang), atau key pengirim belum dikenal.
             print(f"[BROADCAST] block #{blk_dict['index']} -> {h}:{p}: peer tertinggal/bercabang -> sinkron")
             sinkron_peer(h, p, ledger, owned_authors)
         else:
@@ -554,9 +568,11 @@ def sinkron_peer(host, port, ledger, owned_authors) -> bool:
     (longest-chain rule), dorong rantai kita, lalu tukar isi pool.
     Return True bila peer terjangkau."""
     try:
+        # Langkah 1: tukar public key dua arah agar tanda tangan transaksi dan block dari peer dapat diverifikasi.
         kirim_keys_ke_peer(host, port, owned_authors)
         tarik_keys(host, port)
 
+        # Langkah 2: tarik rantai peer. consider_chain memutuskan: SAMA, PERTAHANKAN, DIPERPANJANG, GANTI, SERI, atau REJECT.
         r = send_message(host, port, {"type": "GET_CHAIN"})
         if r.get("type") == "CHAIN" and isinstance(r.get("blocks"), list):
             hasil = ledger.consider_chain(r["blocks"])
@@ -565,9 +581,11 @@ def sinkron_peer(host, port, ledger, owned_authors) -> bool:
         else:
             print(f"[SYNC] {host}:{port} tidak memberi rantai yang valid: {r.get('reason')}")
 
+        # Langkah 3: dorong rantai kita ke peer; peer menjalankan consider_chain yang sama (sinkron DUA ARAH).
         r2 = send_message(host, port, {"type": "PUSH_CHAIN", "blocks": ledger.chain_dicts()}, timeout=10)
         print(f"[SYNC] rantai kita ke {host}:{port}: {r2.get('status', r2.get('reason'))}")
 
+        # Langkah 4: tukar isi pool. Pool peer diambil, lalu pool kita dikirim; transaksi valid yang belum dikenal ikut masuk.
         rp = send_message(host, port, {"type": "GET_POOL"})
         if rp.get("type") == "POOL" and isinstance(rp.get("transactions"), list):
             for t in rp["transactions"]:
@@ -576,12 +594,15 @@ def sinkron_peer(host, port, ledger, owned_authors) -> bool:
             send_message(host, port, {"type": "ADD_TX", "transaction": t, "relay": False})
         return True
     except OSError as e:
+        # Peer tidak terjangkau: kembalikan False (RESOLVE memakainya untuk melaporkan 'terjangkau').
         print(f"[SYNC] Gagal menghubungi {host}:{port}: {e}")
         return False
 
 
 def mine_and_broadcast(ledger, peers, owned_authors, max_tx=MAX_TX_PER_BLOCK):
     """Tambang satu block dari pool lalu siarkan. Return (block, percobaan, detik)."""
+    # mine_pending mengambil transaksi dari pool, mencari nonce (PoW), dan memasukkan block ke rantai lokal.
+    # Baru setelah itu block disiarkan ke peer.
     blk, percobaan, detik = ledger.mine_pending(max_tx)
     broadcast_block(block_to_dict(blk), ledger, peers, owned_authors)
     return blk, percobaan, detik
@@ -589,6 +610,7 @@ def mine_and_broadcast(ledger, peers, owned_authors, max_tx=MAX_TX_PER_BLOCK):
 
 # ---------- logika pesan (bebas transport) ----------
 
+# Validasi field teks dari klien: harus string dengan panjang 1 sampai FIELD_TEKS_MAX.
 def _str_field(msg, nama):
     v = msg.get(nama)
     if not isinstance(v, str) or not (1 <= len(v) <= FIELD_TEKS_MAX):
@@ -599,18 +621,22 @@ def _str_field(msg, nama):
 def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
     """Logika satu pesan: dict masuk, dict balasan. Tidak tahu apa pun soal HTTP;
     (metode, path) dipetakan ke tipe pesan oleh NodeHandler."""
+    # Satu fungsi untuk semua pesan. Tipe pesan sudah ditentukan rute HTTP oleh NodeHandler.
     mtype = msg.get("type")
     owned_authors = owned_authors or []
 
     if mtype == "GET_CHAIN":
         return {"type": "CHAIN", "blocks": ledger.chain_dicts()}
 
+    # Peer mengusulkan rantainya: diterima hanya bila sah penuh dan lebih panjang (consider_chain).
     if mtype == "PUSH_CHAIN":
         hasil = ledger.consider_chain(msg.get("blocks"))
         if hasil["status"] == "REJECT":
             return {"type": "REJECT", "reason": hasil.get("alasan", "rantai ditolak"), "status": "REJECT"}
         return {"type": "OK", "status": hasil["status"], "panjang": hasil.get("panjang")}
 
+    # Block baru dari peer: ADDED/DUPLICATE = OK; FORK atau key belum dikenal = pengirim diminta sinkron;
+    # alasan lain = ditolak (HTTP 409).
     if mtype == "NEW_BLOCK":
         status, alasan = ledger.receive_block(msg.get("block"))
         if status in ("ADDED", "DUPLICATE"):
@@ -622,6 +648,8 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
     if mtype == "GET_POOL":
         return {"type": "POOL", "transactions": ledger.pool_snapshot()}
 
+    # Transaksi bertanda tangan dari peer atau klien. relay=True (bawaan) = siarkan ke peer lain;
+    # siaran antar-node memakai relay=False.
     if mtype == "ADD_TX":
         tx = msg.get("transaction")
         status, alasan = ledger.add_to_pool(tx)
@@ -636,6 +664,8 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
             reply["perlu_sinkron"] = True
         return reply
 
+    # Kemudahan lab/demo: node membuat dan menandatangani transaksi dengan key aktor lokal.
+    # Pengirim harus aktor yang private key-nya dipegang node ini.
     if mtype == "CREATE_TX":
         try:
             sender = _str_field(msg, "sender")
@@ -657,6 +687,7 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
             broadcast_transaction(tx, peers, ledger, owned_authors)
         return {"type": "OK", "created": True, "tx_id": tx["tx_id"]}
 
+    # Tambang satu block dari pool (maksimum max_tx transaksi, bawaan MAX_TX_PER_BLOCK) lalu siarkan.
     if mtype == "MINE":
         max_tx = msg.get("max_tx", MAX_TX_PER_BLOCK)
         if not isinstance(max_tx, int) or isinstance(max_tx, bool) or not (1 <= max_tx <= 500):
@@ -668,6 +699,7 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
         return {"type": "OK", "created": True, "block": block_to_dict(blk),
                 "percobaan": percobaan, "detik": round(detik, 3)}
 
+    # Terima public key aktor dari peer (first-come: key berbeda untuk aktor yang sama ditolak).
     if mtype == "REGISTER_AUTHOR":
         ok, alasan = daftarkan_key(msg.get("author"), msg.get("public_key_pem"))
         if ok:
@@ -678,6 +710,7 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
     if mtype == "GET_KEYS":
         return {"type": "KEYS", "keys": semua_key_publik()}
 
+    # POST /peers (Tugas 4): tambah peer saat node berjalan, tanpa restart.
     if mtype == "ADD_PEER":
         if peers is None:
             return {"type": "REJECT", "reason": "node ini tidak mendukung penambahan peer dinamis"}
@@ -698,6 +731,8 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
             return {"type": "REJECT", "reason": "node ini tidak mendukung daftar peer"}
         return {"type": "PEERS", "peers": [f"{h}:{p}" for h, p in _daftar_peer(peers)]}
 
+    # POST /nodes/resolve (Tugas 5): sinkron dua arah dengan SEMUA peer.
+    # fork_ditangani = jumlah fork baru yang tercatat selama proses ini.
     if mtype == "RESOLVE":
         if peers is None:
             return {"type": "REJECT", "reason": "node ini tidak mendukung RESOLVE"}
@@ -707,6 +742,7 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
         return {"type": "OK", "hasil": hasil, "jumlah_block": ledger.panjang(),
                 "fork_ditangani": len(ledger.fork_history) - fork_sebelum}
 
+    # Ringkasan node. chain_valid dihitung dengan memvalidasi seluruh rantai.
     if mtype == "GET_STATUS":
         ok, _ = ledger.validate()
         return {"type": "STATUS", "aktor_lokal": list(owned_authors), "jumlah_block": ledger.panjang(),
@@ -754,6 +790,7 @@ def buat_transaksi_menu(ledger, peers, owned_authors):
     # [BARU - CP 2] tampilkan isi transaksi dan signature (jalur menu 1)
     cetak_transaksi_dibuat(tx, {"part_id": part_id, "part_name": part_name, "origin": origin,
                                 "destination": dest, "vehicle_id": veh, "status": status})
+    # Transaksi sudah ditandatangani di atas; masukkan ke pool lokal, siarkan ke peer hanya bila lolos.
     hasil, alasan = ledger.add_to_pool(tx)
     if hasil == "NEW":
         broadcast_transaction(tx, peers, ledger, owned_authors)
@@ -764,6 +801,8 @@ def buat_transaksi_menu(ledger, peers, owned_authors):
 # ---------- menjalankan node ----------
 
 def run_node(host, port, owned_authors, peers, data_dir):
+    # Urutan start node: (1) siapkan key aktor, (2) muat chain.json, (3) autosave latar,
+    # (4) nyalakan server HTTP, (5) sinkron ke semua peer, (6) menu interaktif.
     ledger = Ledger()
 
     for author in owned_authors:
