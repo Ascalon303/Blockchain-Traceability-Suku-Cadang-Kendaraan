@@ -20,6 +20,11 @@
 #                                   Ledger.consider_chain (longest-chain rule)
 #   Log console .............. setiap langkah mencetak baris berawalan [TAG]
 #
+# Revisi 6: SMART CONTRACT. Aturan siklus suku cadang dipindah ke modul tersendiri
+# (kontrak_traceability.py, bergaya chaincode/transaction family): transaksi kini
+# memanggil metode kontrak (produce, ship, receive, install, recall) dan dijalankan
+# identik oleh semua node saat transaksi masuk pool dan saat block divalidasi.
+#
 # Perbedaan besar dari revisi 4 (arsipnya ada di arsip_versi_lama/):
 #   - Rantai LINEAR dengan block genesis (bukan banyak lineage per part).
 #   - Satu block memuat DAFTAR transaksi (bukan satu transaksi).
@@ -42,6 +47,8 @@ import time
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+import kontrak_traceability as contract      # smart contract: aturan siklus, hak akses, serah terima, garansi, recall
 
 # [1] IDENTITAS AKTOR -> KEYPAIR RSA
 
@@ -170,30 +177,32 @@ def build_merkle_root(leaves):
 
 # [4] TRANSAKSI BERTANDA TANGAN
 #
-# Satu transaksi = satu perubahan status sebuah suku cadang:
+# Satu transaksi = satu PEMANGGILAN SMART CONTRACT (kontrak_traceability.py) atas
+# sebuah suku cadang:
 #   sender    : aktor pengirim (pemegang private key yang menandatangani)
 #   timestamp : waktu transaksi dibuat
-#   part_id   : id suku cadang  } terlihat semua node, dipakai untuk aturan status
-#   status    : status baru     }
+#   contract  : id kontrak yang dipanggil (mis. "traceability")
+#   version   : versi kontrak (ikut ditandatangani; node menolak versi asing)
+#   method    : metode kontrak (produce, ship, receive, install, recall)
+#   args      : argumen metode, TERLIHAT semua node (mis. {"recipient": "Dealer"})
+#   part_id   : id suku cadang  } terlihat semua node, dipakai aturan kontrak
+#   status    : status hasil metode (turunan dari method; dicek kontrak)
 #   envelope  : detail (part_name, origin, destination, vehicle_id) TERENKRIPSI
 #               dengan public key pengirim -- hanya pengirim yang bisa membukanya
 #   tx_id     : SHA-256 dari seluruh isi di atas (identitas + bukti isi tak berubah)
 #   signature : tanda tangan RSA-PSS pengirim atas tx_id
 #
-# Node memverifikasi tx_id dan signature SEBELUM menerima transaksi ke pool
-# dan sekali lagi saat memvalidasi block.
+# Node memverifikasi tx_id dan signature, lalu MENJALANKAN ATURAN KONTRAK, SEBELUM
+# menerima transaksi ke pool, dan sekali lagi saat memvalidasi block.
 
-ALLOWED_TRANSITIONS = {
-    "PRODUCED": None,
-    "SHIPPED": "PRODUCED",
-    "RECEIVED": "SHIPPED",
-    "INSTALLED": "RECEIVED",
-}
+# Aturan siklus status kini dimiliki SMART CONTRACT (kontrak_traceability.METHODS dan
+# contract.check), bukan lagi tabel ALLOWED_TRANSITIONS di core.
 
 MAX_HEX = 20000                 # batas panjang field hex (ciphertext dst.)
 MAX_TX_PER_BLOCK = 5            # jumlah transaksi maksimum yang ditambang dalam satu block
 MAX_TX_PER_BLOCK_NET = 500      # batas wajar block dari jaringan (anti block raksasa)
-TX_FIELDS = ("sender", "timestamp", "part_id", "status", "envelope", "tx_id", "signature")
+TX_FIELDS = ("sender", "timestamp", "contract", "version", "method", "args", "part_id", "status",
+             "envelope", "tx_id", "signature")
 
 
 class TransactionRejected(Exception):
@@ -226,6 +235,12 @@ def _is_hex(s, exact=None, maxlen=None):
     return True
 
 
+def ringkas_panggilan(tx) -> str:
+    """Bentuk ringkas pemanggilan kontrak untuk log, mis. ship(SP-1, recipient=Dealer)."""
+    args = ", ".join(f"{k}={v}" for k, v in tx["args"].items())
+    return f"{tx['method']}({tx['part_id']}{', ' + args if args else ''})"
+
+
 def _canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
@@ -244,8 +259,17 @@ def check_tx_format(tx):
         return "timestamp transaksi tidak valid"
     if not isinstance(tx["part_id"], str) or not (1 <= len(tx["part_id"]) <= 64):
         return "part_id harus string 1..64 karakter"
-    if not isinstance(tx["status"], str) or tx["status"] not in ALLOWED_TRANSITIONS:
+    if not isinstance(tx["status"], str) or tx["status"] not in contract.KNOWN_STATUSES:
         return f"status tidak dikenal: {tx['status']!r}"
+    for f, batas in (("contract", 64), ("version", 16), ("method", 32)):
+        if not isinstance(tx[f], str) or not (1 <= len(tx[f]) <= batas):
+            return f"{f} harus string 1..{batas} karakter"
+    if not isinstance(tx["args"], dict) or len(tx["args"]) > 8:
+        return "args harus objek dengan paling banyak 8 argumen"
+    for k, v in tx["args"].items():
+        if not isinstance(k, str) or not (1 <= len(k) <= 32) or not isinstance(v, str) \
+                or len(v) > contract.ARG_MAX_LEN:
+            return "args hanya boleh berisi pasangan string (nama <= 32, nilai <= 200 karakter)"
     env = tx["envelope"]
     if not isinstance(env, dict) or set(env) != {"ciphertext", "nonce", "encrypted_key"}:
         return "envelope tidak valid"
@@ -261,22 +285,41 @@ def check_tx_format(tx):
 
 def tx_hash(tx) -> str:
     """Hash isi transaksi (tanpa tx_id dan signature). Dihitung ulang tiap verifikasi."""
-    body = {k: tx[k] for k in ("sender", "timestamp", "part_id", "status", "envelope")}
+    body = {k: tx[k] for k in ("sender", "timestamp", "contract", "version", "method", "args",
+                               "part_id", "status", "envelope")}
     return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
 
 
-def make_transaction(sender, part_id, part_name, origin, destination, vehicle_id, status):
-    """Buat transaksi dan TANDATANGANI dengan private key sender (harus dipegang node ini)."""
+def make_transaction(sender, part_id, part_name, origin, destination, vehicle_id,
+                     status=None, method=None, args=None):
+    """Buat transaksi pemanggilan kontrak dan TANDATANGANI dengan private key sender
+    (harus dipegang node ini). Sebutkan `method` (produce/ship/receive/install/recall)
+    dan `args`-nya; atau cukup `status` untuk metode tanpa argumen (PRODUCED -> produce).
+    Pembuatan transaksi TIDAK memeriksa hak akses: aturan kontrak ditegakkan node
+    penerima, sehingga transaksi yang melanggar tetap bisa dibuat lalu DITOLAK."""
     if sender not in AUTHOR_KEYS:
         raise PermissionError(f"Node ini tidak memegang private key '{sender}' -- tidak bisa menandatangani")
+    if method is None:
+        method = contract.METHOD_FOR_STATUS.get(status)
+        if method is None:
+            raise ValueError(f"status tidak dikenal: {status!r}")
+    elif method not in contract.METHODS:
+        raise ValueError(f"metode tidak dikenal: {method!r}")
+    status_metode = contract.METHODS[method]["status"]
+    if status is not None and status != status_metode:
+        raise ValueError(f"status {status!r} tidak sesuai metode {method!r} ({status_metode})")
     private_key, public_key = AUTHOR_KEYS[sender]
     detail = {"part_name": part_name, "origin": origin,
               "destination": destination, "vehicle_id": vehicle_id}
     tx = {
         "sender": sender,
         "timestamp": round(time.time(), 3),
+        "contract": contract.CONTRACT_ID,
+        "version": contract.CONTRACT_VERSION,
+        "method": method,
+        "args": dict(args or {}),
         "part_id": part_id,
-        "status": status,
+        "status": status_metode,
         "envelope": hybrid_encrypt(_canonical(detail), public_key),
     }
     tx["tx_id"] = tx_hash(tx)
@@ -309,8 +352,9 @@ def read_transaction_details(tx):
 
 
 class ChainState:
-    """Ringkasan rantai yang dibutuhkan untuk memvalidasi transaksi baru:
-    status terakhir tiap part_id dan himpunan tx_id yang sudah ada."""
+    """World state kontrak, dibangun dari rantai: catatan tiap part_id
+    (status, produsen, pemegang, penerima, garansi, recall) dan himpunan tx_id yang
+    sudah ada. Perubahan state dilakukan oleh kontrak (contract.apply)."""
 
     def __init__(self):
         self.parts = {}
@@ -318,12 +362,15 @@ class ChainState:
 
     def copy(self):
         c = ChainState()
-        c.parts = dict(self.parts)
+        c.parts = {pid: dict(rec) for pid, rec in self.parts.items()}
         c.tx_ids = set(self.tx_ids)
         return c
 
-    def apply(self, tx):
-        self.parts[tx["part_id"]] = tx["status"]
+    def apply(self, tx, block_time=None):
+        """`block_time` = timestamp block yang memuat transaksi (satu-satunya sumber waktu
+        kontrak). Untuk state sementara (pool) dipakai timestamp transaksi."""
+        waktu = tx["timestamp"] if block_time is None else block_time
+        contract.apply(tx, self.parts, waktu)
         self.tx_ids.add(tx["tx_id"])
 
 
@@ -331,13 +378,13 @@ def state_of_chain(chain) -> ChainState:
     st = ChainState()
     for blk in chain:
         for tx in blk.transactions:
-            st.apply(tx)
+            st.apply(tx, blk.timestamp)
     return st
 
 
 def validate_transaction(tx, state: ChainState):
     """Validasi lengkap satu transaksi terhadap `state`. Return (ok, alasan).
-    Urutan: bentuk -> tx_id dan tanda tangan -> duplikat -> aturan status.
+    Urutan: bentuk -> tx_id dan tanda tangan -> duplikat -> ATURAN KONTRAK.
     Integritas diperiksa SEBELUM duplikat: transaksi yang isinya diubah tetapi
     memakai tx_id yang sudah ada harus DITOLAK, bukan dianggap duplikat."""
     ok, alasan = verify_transaction(tx)       # sudah memeriksa bentuk
@@ -346,18 +393,7 @@ def validate_transaction(tx, state: ChainState):
     if tx["tx_id"] in state.tx_ids:
         return False, "transaksi sudah ada (duplikat)"
 
-    status = tx["status"]
-    syarat = ALLOWED_TRANSITIONS[status]
-    terakhir = state.parts.get(tx["part_id"])
-    if syarat is None:
-        if terakhir is not None:
-            return False, f"part_id '{tx['part_id']}' sudah pernah diproduksi (status terakhir {terakhir})"
-        return True, ""
-    if terakhir is None:
-        return False, f"urutan status tidak valid: part '{tx['part_id']}' belum ada -> {status}"
-    if terakhir != syarat:
-        return False, f"urutan status tidak valid: {terakhir} -> {status}"
-    return True, ""
+    return contract.check(tx, state.parts)          # smart contract: hak akses, urutan, serah terima, recall
 
 
 # [5] BLOCK
@@ -564,7 +600,7 @@ def validate_block(block, prev, state: ChainState, difficulty=DIFFICULTY):
         ok, alasan = validate_transaction(tx, st)
         if not ok:
             return False, f"transaksi ke-{i}: {alasan}", None
-        st.apply(tx)
+        st.apply(tx, block.timestamp)
     return True, "", st
 
 
@@ -633,6 +669,17 @@ class Ledger:
         with self.lock:
             return copy.deepcopy(self.pool)
 
+    def parts_info(self, now=None):
+        """World state kontrak: catatan tiap suku cadang + status garansi pada waktu `now`
+        (hanya untuk pembacaan; tidak ikut konsensus)."""
+        now = time.time() if now is None else now
+        st = self.state_chain()
+        return {pid: dict(rec, warranty_status=contract.warranty_status(rec, now))
+                for pid, rec in st.parts.items()}
+
+    def part_info(self, part_id, now=None):
+        return self.parts_info(now).get(part_id)
+
     # ---------- transaction pool ----------
 
     def add_to_pool(self, tx):
@@ -650,10 +697,16 @@ class Ledger:
             ok, alasan = validate_transaction(tx, self._state_with_pool())
             if not ok:
                 self.log("TX", f"DITOLAK {str(tx_id)[:12] if tx_id else '?'}: {alasan}")
+                if alasan.startswith(contract.PREFIX):          # ditolak oleh aturan smart contract
+                    self.log("CONTRACT", f"{contract.CONTRACT_ID} v{contract.CONTRACT_VERSION} "
+                                         f"{ringkas_panggilan(tx)} oleh {tx['sender']} DITOLAK -> "
+                                         f"{alasan[len(contract.PREFIX):]}")
                 return "REJECT", alasan
             self.pool.append(copy.deepcopy(tx))
-            self.log("TX", f"DITERIMA {tx['tx_id'][:12]} {tx['sender']} {tx['part_id']} -> {tx['status']} "
+            self.log("TX", f"DITERIMA {tx['tx_id'][:12]} {tx['sender']} {ringkas_panggilan(tx)} -> {tx['status']} "
                            f"(tanda tangan valid)")
+            self.log("CONTRACT", f"{contract.CONTRACT_ID} v{contract.CONTRACT_VERSION} "
+                                 f"{ringkas_panggilan(tx)} oleh {tx['sender']} LOLOS aturan kontrak")
             self.log("POOL", f"{len(self.pool)} transaksi pending")
             return "NEW", ""
 
@@ -914,10 +967,11 @@ def print_chain(chain):
         print(f"  nonce         : {blk.nonce} (extra_nonce {blk.extra_nonce})")
         print(f"  transaksi     : {len(blk.transactions)}")
         for tx in blk.transactions:
-            print(f"    - {tx['tx_id'][:12]}  {tx['sender']:<11} {tx['part_id']:<10} {tx['status']}")
+            print(f"    - {tx['tx_id'][:12]}  {tx['sender']:<11} {ringkas_panggilan(tx)} -> {tx['status']}")
             try:
                 d = read_transaction_details(tx)
-                print(f"        detail: {d['part_name']} | {d['origin']} -> {d['destination']} | {d['vehicle_id']}")
+                print(f"        detail: {d.get('part_name', '')} | {d.get('origin', '')} -> "
+                      f"{d.get('destination', '')} | {d.get('vehicle_id', '')}")
             except PermissionError:
                 print("        detail: (terenkripsi -- node ini tidak memegang private key pengirim)")
 
@@ -932,6 +986,28 @@ def pilih_dari_daftar(daftar, label):
         if pilihan.isdigit() and 1 <= int(pilihan) <= len(daftar):
             return daftar[int(pilihan) - 1]
         print("Nomor tidak valid, coba lagi.")
+
+
+def pilih_metode_kontrak():
+    """Pilih metode kontrak. Semua metode ditampilkan beserta aktor yang berhak, sehingga
+    pemanggilan oleh aktor yang salah dapat diperagakan dan DITOLAK oleh kontrak."""
+    nama = list(contract.METHODS)
+    label = [f"{n:<8} (boleh: {', '.join(contract.METHODS[n]['roles'])})" for n in nama]
+    return nama[label.index(pilih_dari_daftar(label, "metode kontrak"))]
+
+
+def tampilkan_parts(ledger):
+    """Cetak world state kontrak: status, pemegang, penerima, garansi, recall tiap part."""
+    info = ledger.parts_info()
+    print(f"\n=== STATUS SUKU CADANG (kontrak {contract.CONTRACT_ID} v{contract.CONTRACT_VERSION}) ===")
+    if not info:
+        print("  (belum ada suku cadang di rantai)")
+    for pid, r in sorted(info.items()):
+        print(f"  {pid}: status={r['status']} | pemegang={r['holder']} | penerima={r['recipient'] or '-'} "
+              f"| garansi={r['warranty_status']}"
+              + (f" (sampai {time.strftime('%Y-%m-%d', time.localtime(r['warranty_until']))})"
+                 if r["warranty_until"] else "")
+              + (f" | RECALL: {r['recall_reason']}" if r["recalled"] else ""))
 
 
 def demo_manipulasi(chain, difficulty=DIFFICULTY):
@@ -991,14 +1067,16 @@ def demo_manipulasi(chain, difficulty=DIFFICULTY):
 
 def load_transactions_from_json(ledger, path):
     """Muat daftar transaksi dari JSON lalu masukkan ke pool. Setiap entri berisi
-    author, part_id, part_name, origin, destination, vehicle_id, status."""
+    author, part_id, part_name, origin, destination, vehicle_id, method, dan args
+    (mis. {"recipient": "Dealer"} untuk ship)."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     ditambah = ditolak = 0
     for item in data:
         get_or_create_author(item["author"])
         tx = make_transaction(item["author"], item["part_id"], item["part_name"], item["origin"],
-                              item["destination"], item["vehicle_id"], item["status"])
+                              item["destination"], item["vehicle_id"],
+                              method=item["method"], args=item.get("args"))
         status, _ = ledger.add_to_pool(tx)
         if status == "NEW":
             ditambah += 1
@@ -1020,6 +1098,7 @@ def run_cli():
         print("5) Validasi chain")
         print("6) Demo deteksi manipulasi data")
         print("7) Muat transaksi dari contoh_transaksi.json")
+        print("8) Lihat status suku cadang dan garansi (smart contract)")
         print("0) Keluar")
         pilihan = input("Pilih menu: ").strip()
         if pilihan == "1":
@@ -1029,8 +1108,14 @@ def run_cli():
             origin = input("origin: ").strip()
             dest = input("destination: ").strip()
             veh = input("vehicle_id: ").strip()
-            status = pilih_dari_daftar(list(ALLOWED_TRANSITIONS), "status")
-            tx = make_transaction(sender, part_id, part_name, origin, dest, veh, status)
+            metode = pilih_metode_kontrak()
+            args = {}
+            for nama in contract.METHODS[metode]["args"]:
+                if nama == "recipient":
+                    args[nama] = pilih_dari_daftar(list(contract.RECEIVERS), "penerima")
+                else:
+                    args[nama] = input(f"{nama}: ").strip()
+            tx = make_transaction(sender, part_id, part_name, origin, dest, veh, method=metode, args=args)
             st, alasan = ledger.add_to_pool(tx)
             print("-> masuk pool" if st == "NEW" else f"-> {st}: {alasan}")
         elif pilihan == "2":
@@ -1052,6 +1137,8 @@ def run_cli():
         elif pilihan == "7":
             print(load_transactions_from_json(ledger, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                    "contoh_transaksi.json")))
+        elif pilihan == "8":
+            tampilkan_parts(ledger)
         elif pilihan == "0":
             break
         else:

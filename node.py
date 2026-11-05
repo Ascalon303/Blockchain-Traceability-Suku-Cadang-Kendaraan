@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-node.py -- satu NODE blockchain traceability suku cadang kendaraan (revisi 5).
+node.py -- satu NODE blockchain traceability suku cadang kendaraan (revisi 6: smart contract).
 
 Tiap laptop/container menjalankan satu node. Node memegang private key sebagian
 aktor (--authors), menyimpan rantai LINEAR + transaction pool, dan berbicara
@@ -17,14 +17,24 @@ Alur utama (ketentuan C.2):
   4. Jika rantai bercabang, node memakai LONGEST-CHAIN RULE: rantai sah yang lebih
      panjang menang; transaksi dari block yang terbuang kembali ke pool.
 
+SMART CONTRACT: setiap transaksi memanggil sebuah metode kontrak "traceability"
+(kontrak_traceability.py: produce, ship, receive, install, recall). Semua node
+menjalankan aturan kontrak yang sama saat transaksi masuk pool dan saat block
+divalidasi (hak akses per aktor, urutan siklus, serah terima, garansi, recall).
+Transaksi yang melanggar kontrak ditolak (HTTP 409) dan block yang memuatnya tidak sah.
+
 Endpoint HTTP (body dan balasan JSON; "type" tetap ada di balasan):
   GET  /chain                 rantai lengkap (termasuk genesis)
   POST /chain                 {"blocks":[...]}  usulkan rantai (diterima bila sah dan lebih panjang)
   POST /blocks                {"block":{...}}   terima satu block baru
   GET  /transactions          isi transaction pool
   POST /transactions          {"transaction":{...}, "relay":true}  masukkan transaksi bertanda tangan
-  POST /transactions/create   {"sender","part_id","part_name","origin","destination","vehicle_id","status"}
+  POST /transactions/create   {"sender","part_id","method","args":{...}, opsional: "part_name","origin",
+                              "destination","vehicle_id"}  (atau "status" untuk metode tanpa argumen)
                               node menandatangani dengan key aktor lokal (kemudahan lab/demo)
+  GET  /contract              deskripsi kontrak: id, versi, metode, aktor yang berhak, argumen
+  GET  /parts                 world state kontrak: status, pemegang, penerima, garansi, recall tiap part
+  GET  /parts/<part_id>       catatan satu suku cadang (404 bila belum ada)
   POST /mine                  {"max_tx":5}  tambang satu block dari pool lalu siarkan
   GET  /keys, POST /keys      tukar public key aktor
   GET  /peers, POST /peers    daftar peer; POST {"peer":"host:port"} (Tugas 4)
@@ -36,7 +46,7 @@ tidak dikenal, 405 metode salah, 409 ditolak (transaksi/block tidak sah, key ben
 411/413 ukuran body, 500 galat internal.
 
 Log console: setiap langkah tercetak dengan tag [NODE] [TX] [POOL] [MINING]
-[BROADCAST] [BLOCK] [SYNC] [FORK] [CHAIN] [KEY] [MANIPULASI].
+[BROADCAST] [BLOCK] [SYNC] [FORK] [CHAIN] [KEY] [CONTRACT] [MANIPULASI].
 
 Keterbatasan (jujur):
   - Siaran block/transaksi dilakukan LANGSUNG oleh pembuatnya ke semua peer; tiap
@@ -57,13 +67,14 @@ import socketserver
 import threading
 import time
 import hashlib      # [BARU] dipakai cetak_identitas untuk sidik jari (SHA-256) public key
+from urllib.parse import unquote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+import kontrak_traceability as contract       # smart contract (aturan siklus, hak akses, serah terima, garansi, recall)
 from blockchain_core_traceability_suku_cadang_kendaraan import (
-    ALLOWED_TRANSITIONS,
     AUTHOR_KEYS,
     AUTHORIZED_ACTORS,
     DIFFICULTY,
@@ -77,10 +88,13 @@ from blockchain_core_traceability_suku_cadang_kendaraan import (
     get_or_create_author,
     make_transaction,
     pilih_dari_daftar,
+    pilih_metode_kontrak,
     print_chain,
     public_key_from_pem,
     public_key_to_pem,
     register_public_key,
+    ringkas_panggilan,
+    tampilkan_parts,
 )
 
 KEY_LOCK = threading.Lock()
@@ -175,7 +189,8 @@ def cetak_transaksi_dibuat(tx, isi):
     sig = str(tx["signature"])
     print(f"[TX] DIBUAT & DITANDATANGANI oleh {tx['sender']} | part_id={isi['part_id']} "
           f"part_name={isi['part_name']!r} {isi['origin']}->{isi['destination']} "
-          f"vehicle={isi['vehicle_id']} status={isi['status']}")
+          f"vehicle={isi['vehicle_id']} status={tx['status']}")
+    print(f"[TX]   pemanggilan kontrak: {tx['contract']} v{tx['version']} {ringkas_panggilan(tx)}")
     print(f"[TX]   tx_id={tx['tx_id'][:16]}...  signature={sig[:24]}...{sig[-8:]} (RSA-PSS)")
 
 
@@ -185,7 +200,7 @@ def simpan_state(ledger, path):
     """Simpan rantai, pool, dan public key ke JSON secara ATOMIK (tulis file
     sementara lalu os.replace) supaya file tidak rusak bila proses mati di tengah."""
     with ledger.lock:
-        data = {"version": 2, "chain": ledger.chain_dicts(), "pool": ledger.pool_snapshot()}
+        data = {"version": 3, "chain": ledger.chain_dicts(), "pool": ledger.pool_snapshot()}
     data["public_keys"] = semua_key_publik()
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
@@ -206,7 +221,7 @@ def muat_state(ledger, path):
     except (OSError, ValueError) as e:
         print(f"[NODE] {path} tidak bisa dibaca ({e}); mulai dari genesis")
         return
-    if not isinstance(data, dict) or data.get("version") != 2:
+    if not isinstance(data, dict) or data.get("version") != 3:
         cadangan = path + ".format-lama.bak"
         try:
             os.replace(path, cadangan)
@@ -255,6 +270,8 @@ RUTE_HTTP = {
     "GET_PEERS":       ("GET",  "/peers"),
     "RESOLVE":         ("POST", "/nodes/resolve"),    # Tugas 5
     "GET_STATUS":      ("GET",  "/status"),
+    "GET_CONTRACT":    ("GET",  "/contract"),         # smart contract
+    "GET_PARTS":       ("GET",  "/parts"),            # world state kontrak
 }
 _TIPE_DARI_RUTE = {rute: tipe for tipe, rute in RUTE_HTTP.items()}
 _PATH_DIKENAL = {path for _, path in RUTE_HTTP.values()}
@@ -269,6 +286,8 @@ class _BodyError(Exception):
 def _status_http(metode: str, path: str, reply: dict) -> int:
     """Terjemahkan balasan (dict) menjadi kode status HTTP."""
     tipe = reply.get("type")
+    if "http_status" in reply:
+        return reply["http_status"]                  # balasan boleh menentukan kodenya (mis. 404)
     if tipe == "REJECT":
         return 400 if path == "/peers" else 409     # format peer salah = 400; transaksi/block ditolak = 409
     if tipe == "ERROR":
@@ -332,8 +351,12 @@ class NodeHandler(BaseHTTPRequestHandler):
         metode = self.command
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         tipe = _TIPE_DARI_RUTE.get((metode, path))
+        tambahan = {}
+        if tipe is None and metode == "GET" and path.startswith("/parts/"):
+            tipe = "GET_PART"                        # GET /parts/<part_id>
+            tambahan = {"part_id": unquote(path[len("/parts/"):])}
         if tipe is None:
-            if path in _PATH_DIKENAL:
+            if path in _PATH_DIKENAL or path.startswith("/parts/"):
                 return self._balas(405, {"type": "ERROR",
                                          "reason": f"metode {metode} tidak didukung untuk {path}"})
             return self._balas(404, {"type": "ERROR", "reason": f"endpoint tidak dikenal: {path}"})
@@ -342,6 +365,7 @@ class NodeHandler(BaseHTTPRequestHandler):
         except _BodyError as e:
             return self._balas(e.status, {"type": "ERROR", "reason": str(e)})
         msg = dict(body)
+        msg.update(tambahan)
         msg["type"] = tipe          # tipe ditentukan rute, bukan isi body
         try:
             reply = handle_message(msg, self.server.ledger, self.server.peers,
@@ -669,17 +693,28 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
     if mtype == "CREATE_TX":
         try:
             sender = _str_field(msg, "sender")
-            isi = {k: _str_field(msg, k) for k in ("part_id", "part_name", "origin", "destination",
-                                                    "vehicle_id", "status")}
+            part_id = _str_field(msg, "part_id")
+            detail = {}
+            for k in ("part_name", "origin", "destination", "vehicle_id"):
+                detail[k] = _str_field(msg, k) if k in msg else "-"      # detail opsional (terenkripsi)
         except ValueError as e:
             return {"type": "REJECT", "reason": str(e)}
-        if isi["status"] not in ALLOWED_TRANSITIONS:
-            return {"type": "REJECT", "reason": f"status tidak dikenal: {isi['status']!r}"}
+        metode, status_msg, args = msg.get("method"), msg.get("status"), msg.get("args", {})
+        if metode is None and status_msg is None:
+            return {"type": "REJECT", "reason": "sebutkan 'method' (atau 'status' untuk metode tanpa argumen)"}
+        if not isinstance(args, dict):
+            return {"type": "REJECT", "reason": "args harus berupa objek"}
         if sender not in owned_authors:
             return {"type": "REJECT", "reason": f"node ini tidak memegang private key '{sender}'"}
-        tx = make_transaction(sender, isi["part_id"], isi["part_name"], isi["origin"],
-                              isi["destination"], isi["vehicle_id"], isi["status"])
-        cetak_transaksi_dibuat(tx, isi)        # [BARU - CP 2] jalur HTTP (kirim_contoh.py / serangan.py)
+        try:
+            tx = make_transaction(sender, part_id, detail["part_name"], detail["origin"],
+                                  detail["destination"], detail["vehicle_id"],
+                                  status=status_msg, method=metode, args=args)
+        except ValueError as e:
+            return {"type": "REJECT", "reason": str(e)}
+        # Aturan kontrak SENGAJA tidak dicek di sini: transaksi yang melanggar tetap dibuat dan
+        # ditandatangani, lalu DITOLAK oleh add_to_pool (log [CONTRACT] DITOLAK), seperti node lain.
+        cetak_transaksi_dibuat(tx, dict(detail, part_id=part_id))   # [BARU - CP 2] jalur HTTP
         status, alasan = ledger.add_to_pool(tx)
         if status != "NEW":
             return {"type": "REJECT", "reason": alasan}
@@ -748,7 +783,21 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
         return {"type": "STATUS", "aktor_lokal": list(owned_authors), "jumlah_block": ledger.panjang(),
                 "ujung_hash": ledger.tip().hash, "pool": len(ledger.pool_snapshot()),
                 "peers": [f"{h}:{p}" for h, p in _daftar_peer(peers)], "difficulty": DIFFICULTY,
-                "chain_valid": ok}
+                "kontrak": f"{contract.CONTRACT_ID} v{contract.CONTRACT_VERSION}", "chain_valid": ok}
+
+    # Smart contract: deskripsi kontrak dan world state (hanya baca).
+    if mtype == "GET_CONTRACT":
+        return dict(contract.describe(), type="CONTRACT")
+
+    if mtype == "GET_PARTS":
+        return {"type": "PARTS", "parts": ledger.parts_info()}
+
+    if mtype == "GET_PART":
+        pid = msg.get("part_id")
+        info = ledger.part_info(pid) if isinstance(pid, str) else None
+        if info is None:
+            return {"type": "ERROR", "reason": f"part '{pid}' belum ada di rantai", "http_status": 404}
+        return {"type": "PART", "part_id": pid, "part": info}
 
     return {"type": "ERROR", "reason": f"tipe pesan tidak dikenal: {mtype}"}
 
@@ -782,14 +831,20 @@ def buat_transaksi_menu(ledger, peers, owned_authors):
     origin = input("origin: ").strip()
     dest = input("destination: ").strip()
     veh = input("vehicle_id: ").strip()
-    status = pilih_dari_daftar(list(ALLOWED_TRANSITIONS), "status")
-    if not all([part_id, part_name, origin, dest, veh]):
+    metode = pilih_metode_kontrak()                  # semua metode ditampilkan beserta aktor yang berhak
+    args = {}
+    for nama in contract.METHODS[metode]["args"]:
+        if nama == "recipient":
+            args[nama] = pilih_dari_daftar(list(contract.RECEIVERS), "penerima")
+        else:
+            args[nama] = input(f"{nama}: ").strip()
+    if not all([part_id, part_name, origin, dest, veh]) or not all(args.values()):
         print("Semua field wajib diisi.")
         return
-    tx = make_transaction(sender, part_id, part_name, origin, dest, veh, status)
+    tx = make_transaction(sender, part_id, part_name, origin, dest, veh, method=metode, args=args)
     # [BARU - CP 2] tampilkan isi transaksi dan signature (jalur menu 1)
     cetak_transaksi_dibuat(tx, {"part_id": part_id, "part_name": part_name, "origin": origin,
-                                "destination": dest, "vehicle_id": veh, "status": status})
+                                "destination": dest, "vehicle_id": veh})
     # Transaksi sudah ditandatangani di atas; masukkan ke pool lokal, siarkan ke peer hanya bila lolos.
     hasil, alasan = ledger.add_to_pool(tx)
     if hasil == "NEW":
@@ -832,6 +887,7 @@ def run_node(host, port, owned_authors, peers, data_dir):
             print("7) Kelola peer (tambah/hapus)")
             print("8) Riwayat fork")
             print("9) Demo deteksi manipulasi data (pada salinan)")
+            print("10) Lihat status suku cadang dan garansi (smart contract)")
             print("0) Keluar")
             pilihan = input("Pilih menu: ").strip()
 
@@ -867,6 +923,8 @@ def run_node(host, port, owned_authors, peers, data_dir):
                 print("[MANIPULASI] Memanipulasi SALINAN rantai (rantai asli tidak berubah):")
                 for judul, terdeteksi, alasan in demo_manipulasi(salinan):
                     print(f"  {'[TERDETEKSI]' if terdeteksi else '[LOLOS!]    '} {judul}\n        -> {alasan}")
+            elif pilihan == "10":
+                tampilkan_parts(ledger)
             elif pilihan == "0":
                 break
             else:
