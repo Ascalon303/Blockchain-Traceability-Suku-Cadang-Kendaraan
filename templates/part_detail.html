@@ -1,0 +1,29 @@
+{% extends "base.html" %}{% block body %}
+<h1>{{ p.part_id }} {% if not p.active %}<span class="badge b-bad">NONAKTIF (soft delete)</span>{% endif %}{% if p.recalled %}<span class="badge b-bad">RECALL: {{ p.recall_reason }}</span>{% endif %}</h1>
+<div class="card"><table>
+<tr><th style="width:200px">Nama</th><td>{{ p.part_name or '(terenkripsi: node ini tidak memegang key pengirim)' }}</td><th style="width:200px">Status</th><td><span class="badge">{{ p.status }}</span></td></tr>
+<tr><th>Kendaraan</th><td>{{ p.vehicle_id or '-' }}</td><th>Pemegang / penerima</th><td>{{ p.holder }} / {{ p.recipient or '-' }}</td></tr>
+<tr><th>Rute terakhir</th><td>{{ p.origin or '-' }} &rarr; {{ p.destination or '-' }}</td><th>Revisi data</th><td>{{ p.revision }}</td></tr>
+<tr><th>Dibuat di block</th><td>#{{ p.created_block }} ({{ p.created_at|waktu }})</td><th>Terakhir diubah di block</th><td>#{{ p.last_block }} ({{ p.updated_at|waktu }})</td></tr>
+<tr><th>Garansi sampai</th><td>{{ p.warranty_until|waktu }}</td><th>Dinonaktifkan</th><td>{% if not p.active %}{{ p.deactivated_at|waktu }} &mdash; {{ p.deactivate_reason }}{% else %}-{% endif %}</td></tr>
+</table></div>
+{% if p.active %}<div class="card"><b>Operasi</b><br>
+<a class="btn sm sec" href="{{ url_for('part_edit', pid=p.part_id) }}">Ubah data (update)</a>
+<form class="inline" method="post" action="{{ url_for('part_status', pid=p.part_id) }}">
+<input type="hidden" name="tambang" value="1">
+<select name="sender" style="width:auto">{% for a in aktor %}<option>{{ a }}</option>{% endfor %}</select>
+<select name="method" style="width:auto"><option>ship</option><option>receive</option><option>install</option><option>recall</option></select>
+<select name="recipient" style="width:auto" title="penerima (untuk ship)"><option>Dealer</option><option>Bengkel</option></select>
+<input name="reason" placeholder="alasan (recall)" style="width:160px"><button class="btn sm">Jalankan</button></form>
+<form class="inline" method="post" action="{{ url_for('part_deactivate', pid=p.part_id) }}" onsubmit="return confirm('Nonaktifkan? Data tetap ada di rantai.')">
+<input type="hidden" name="tambang" value="1"><input type="hidden" name="sender" value="Produsen"><input name="reason" placeholder="alasan nonaktif" style="width:160px"><button class="btn sm red">Nonaktifkan (soft delete)</button></form></div>{% endif %}
+<h2>Riwayat perubahan (ditelusuri dari rantai)</h2>
+<div class="scroll"><table>
+<tr><th>#</th><th>Waktu (block)</th><th>Block</th><th>Pengirim</th><th>Metode</th><th>Perubahan: nilai lama &rarr; nilai baru</th></tr>
+{% for h in hist %}<tr><td>{{ h.seq }}</td><td>{{ h.block_time|waktu }}</td><td><a href="{{ url_for('chain') }}#b{{ h.block_index }}">#{{ h.block_index }}</a><br><span class="mono mut">{{ h.block_hash[:10] }}</span></td>
+<td>{{ h.sender }}</td><td><b>{{ h.method }}</b>{% for k,v in h.args.items() %}<br><span class="mut">{{ k }}={{ v }}</span>{% endfor %}</td>
+<td>{% for c in h.changes %}<div>{{ c.field }}: <span class="old">{{ c.old|nilai }}</span> &rarr; <span class="new">{{ c.new|nilai }}</span></div>{% else %}<span class="mut">(tidak ada perubahan data yang terlihat)</span>{% endfor %}
+{% if not h.detail_visible %}<div class="mut">detail terenkripsi: node ini tidak memegang key {{ h.sender }}</div>{% endif %}</td></tr>{% endfor %}
+</table></div>
+<p class="mut">Setiap baris = satu transaksi di satu block. Tidak ada baris yang pernah dihapus atau ditimpa; nilai lama tetap ada di rantai.</p>
+{% endblock %}

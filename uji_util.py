@@ -7,6 +7,7 @@ fungsi kecil untuk memanggil endpoint serta membaca log console node.
 import http.client
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,14 @@ class Node:
                 time.sleep(0.2)
         raise RuntimeError(f"node {self.nama} tidak siap; lihat {self.log_path}")
 
+    def salin_key(self, dari, author):
+        """Khusus uji fork: pakai private key `author` yang SAMA dengan node `dari` (keduanya harus punya
+        key itu agar masing-masing bisa membuat transaksi sah pada rantai kosong tanpa bentrok key).
+        Panggil SETELAH `dari.start()` dan SEBELUM `self.start()`."""
+        tujuan = os.path.join(self.data_dir, "keys")
+        os.makedirs(tujuan, exist_ok=True)
+        shutil.copy(os.path.join(dari.data_dir, "keys", f"{author}.pem"), tujuan)
+
     def stop(self):
         """Tutup dengan rapi (stdin ditutup -> node menyimpan state lalu keluar)."""
         if self.proc is None:
@@ -107,11 +116,21 @@ class Node:
     def status(self):
         return self.req("GET", "/status")[1]
 
-    def buat_tx(self, sender, part_id, status, nama="Filter Oli"):
-        """Buat transaksi lewat POST /transactions/create. Return (status_http, balasan)."""
-        return self.req("POST", "/transactions/create", {
-            "sender": sender, "part_id": part_id, "part_name": nama, "origin": "Produsen",
-            "destination": "Dealer", "vehicle_id": "VH-1", "status": status})
+    def buat_tx(self, sender, part_id, status=None, nama="Filter Oli", method=None, args=None):
+        """Buat transaksi lewat POST /transactions/create. Return (status_http, balasan).
+        Sebutkan `status` (PRODUCED/SHIPPED/...) atau `method` (+ `args`). Untuk SHIPPED tanpa `args`,
+        penerima bawaan = Dealer (kontrak v1.0+ mewajibkan argumen recipient pada ship)."""
+        body = {"sender": sender, "part_id": part_id, "part_name": nama, "origin": "Produsen",
+                "destination": "Dealer", "vehicle_id": "VH-1"}
+        if method is not None:
+            body["method"] = method
+        else:
+            body["status"] = status
+        if args is None and (method == "ship" or (method is None and status == "SHIPPED")):
+            args = {"recipient": "Dealer"}
+        if args:
+            body["args"] = args
+        return self.req("POST", "/transactions/create", body)
 
     def tambang(self, max_tx=5):
         return self.req("POST", "/mine", {"max_tx": max_tx}, timeout=90)

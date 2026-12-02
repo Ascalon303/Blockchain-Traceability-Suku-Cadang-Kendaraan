@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% block body %}
+<h1>Smart contract</h1>
+{% if c %}<div class="card"><b>{{ c.id }} v{{ c.version }}</b> &middot; alamat contract: <span class="mono">{{ c.address }}</span><br>
+<span class="mut">hash kode: <span class="mono">{{ c.code_hash }}</span> (node dengan kode/versi berbeda punya alamat berbeda)</span>
+<table style="margin-top:10px"><tr><th>Metode</th><th>Boleh dipanggil</th><th>Status hasil</th><th>Argumen</th></tr>
+{% for n, m in c.methods.items() %}<tr><td><code>{{ n }}</code></td><td>{{ m.roles|join(', ') }}</td><td>{{ m.status }}</td><td>{{ m.args|join(', ') or '-' }}</td></tr>{% endfor %}</table></div>{% endif %}
+<div class="card"><b>Panggil metode kontrak</b> <span class="mut">(semua metode bisa dicoba oleh aktor mana pun di node ini; pelanggaran DITOLAK kontrak, tanpa block)</span>
+<form method="post"><div class="row">
+<div><label>Pengirim</label><select name="sender">{% for a in aktor %}<option>{{ a }}</option>{% endfor %}</select></div>
+<div><label>Metode</label><select name="method">{% if c %}{% for n in c.methods %}<option>{{ n }}</option>{% endfor %}{% endif %}</select></div>
+<div><label>part_id</label><input name="part_id" required list="pl"><datalist id="pl">{% for k in ps %}<option value="{{ k }}">{% endfor %}</datalist></div>
+<div><label>recipient (ship)</label><select name="recipient"><option>Dealer</option><option>Bengkel</option></select></div>
+<div><label>reason (recall/update/deactivate)</label><input name="reason" maxlength="200"></div>
+<div><label>part_name (produce/update)</label><input name="part_name" value="Filter Oli"></div>
+<div><label>vehicle_id</label><input name="vehicle_id" value="VH-1"></div>
+<div><label>origin</label><input name="origin" value="Produsen"></div>
+<div><label>destination</label><input name="destination" value="Distributor"></div></div>
+<label style="font-weight:400"><input type="checkbox" name="tambang" value="1" checked> Langsung tambang</label>
+<button class="btn">Panggil kontrak</button></form></div>
+<h2>World state kontrak (dari rantai)</h2>
+<div class="scroll"><table><tr><th>part_id</th><th>status</th><th>pemegang</th><th>penerima</th><th>aktif</th><th>recall</th><th>garansi</th><th>revisi</th></tr>
+{% for k, r in ps.items() %}<tr><td>{{ k }}</td><td>{{ r.status }}</td><td>{{ r.holder }}</td><td>{{ r.recipient or '-' }}</td><td>{{ r.active|nilai }}</td><td>{{ r.recalled|nilai }}</td><td>{{ r.warranty_status }}</td><td>{{ r.revision }}</td></tr>{% else %}<tr><td colspan="8" class="mut">(kosong)</td></tr>{% endfor %}</table></div>
+{% endblock %}

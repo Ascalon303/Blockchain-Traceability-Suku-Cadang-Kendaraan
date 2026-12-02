@@ -63,8 +63,8 @@ print("==================== BAGIAN A: ATURAN KONTRAK (TANPA JARINGAN) ==========
 
 print("== A1. Deskripsi kontrak ==")
 d = kc.describe()
-cek("kontrak punya id dan versi", d["id"] == "traceability" and d["version"] == "1.0", f"{d['id']} v{d['version']}")
-cek("lima metode: produce, ship, receive, install, recall", list(d["methods"]) == ["produce", "ship", "receive", "install", "recall"])
+cek("kontrak punya id dan versi", d["id"] == "traceability" and d["version"] == "1.1", f"{d['id']} v{d['version']}")
+cek("tujuh metode: lima siklus + update, deactivate (v1.1)", list(d["methods"]) == ["produce", "ship", "receive", "install", "recall", "update", "deactivate"])
 cek("semua aktor berhak di kontrak adalah aktor berwenang sistem",
     all(a in core.AUTHORIZED_ACTORS for m in kc.METHODS.values() for a in m["roles"]))
 cek("setiap aktor berwenang punya minimal satu metode", all(kc.methods_for_actor(a) for a in core.AUTHORIZED_ACTORS))
@@ -73,7 +73,8 @@ impor = [n for n in ast.walk(ast.parse(src)) if isinstance(n, (ast.Import, ast.I
 cek("kontrak deterministik: tanpa impor apa pun (tanpa jam, acak, berkas, jaringan)", impor == [], f"{len(impor)} impor")
 
 print("== A2. Hak akses: siapa boleh memanggil metode apa ==")
-argumen = {"ship": {"recipient": "Dealer"}, "recall": {"reason": "cacat"}}
+argumen = {"ship": {"recipient": "Dealer"}, "recall": {"reason": "cacat"},
+           "update": {"reason": "koreksi"}, "deactivate": {"reason": "salah input"}}
 for metode, spec in kc.METHODS.items():
     boleh, ditolak_hak = [], []
     for aktor in core.ACTOR_ORDER:
@@ -229,9 +230,9 @@ try:
     time.sleep(1.5)
     s1, c1 = N1.req("GET", "/contract")
     s2, c2 = N2.req("GET", "/contract")
-    cek("GET /contract -> 200, id dan versi kontrak", s1 == 200 and c1["id"] == "traceability" and c1["version"] == "1.0")
+    cek("GET /contract -> 200, id dan versi kontrak", s1 == 200 and c1["id"] == "traceability" and c1["version"] == "1.1")
     cek("kedua node menjalankan kontrak yang sama", c1 == c2)
-    cek("GET /status menyebut kontrak yang dijalankan", N1.status()["kontrak"] == "traceability v1.0")
+    cek("GET /status menyebut kontrak yang dijalankan", N1.status()["kontrak"] == "traceability v1.1")
 
     print("== B2. Kontrak ditegakkan di jaringan ==")
     st, r = N2.buat_tx("Dealer", "SP-1", method="produce")
@@ -295,7 +296,7 @@ try:
     sp1, sp2 = N1.req("GET", "/parts")[1]["parts"], N2.req("GET", "/parts")[1]["parts"]
     cek("GET /parts: dua suku cadang, identik di kedua node", set(sp1) == {"SP-1", "SP-2"} and sp1 == sp2)
     cek("chain valid di kedua node", N1.status()["chain_valid"] and N2.status()["chain_valid"])
-    cek("log N1 memuat [CONTRACT] LOLOS", "[CONTRACT] traceability v1.0 produce(SP-1) oleh Produsen LOLOS" in N1.log())
+    cek("log N1 memuat [CONTRACT] LOLOS", "[CONTRACT] traceability v1.1 produce(SP-1) oleh Produsen LOLOS" in N1.log())
     cek("log N1 memuat pemanggilan dengan argumen", "ship(SP-1, recipient=Bengkel)" in N1.log())
     sebelum = N2.req("GET", "/parts")[1]["parts"]
     time.sleep(2.5)

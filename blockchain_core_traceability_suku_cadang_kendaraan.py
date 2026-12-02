@@ -49,6 +49,22 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import kontrak_traceability as contract      # smart contract: aturan siklus, hak akses, serah terima, garansi, recall
+import re
+
+
+# [BARU - Checkpoint 6] ALAMAT CONTRACT. Kontrak dipasang ("dideploy") di tiap node; alamatnya
+# diturunkan dari id + versi + hash KODE kontrak, sehingga node dengan kode/versi berbeda
+# otomatis punya alamat berbeda. Line ending dinormalisasi supaya alamat sama di Windows/Linux.
+def contract_address():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kontrak_traceability.py")
+    with open(path, "rb") as f:
+        kode = f.read().replace(b"\r\n", b"\n")
+    kode_hash = hashlib.sha256(kode).hexdigest()
+    alamat = hashlib.sha256(f"{contract.CONTRACT_ID}|{contract.CONTRACT_VERSION}|{kode_hash}".encode()).hexdigest()
+    return "0x" + alamat[:40], kode_hash
+
+
+CONTRACT_ADDRESS, CONTRACT_CODE_HASH = contract_address()
 
 # [1] IDENTITAS AKTOR -> KEYPAIR RSA
 
@@ -622,6 +638,40 @@ def is_chain_valid(chain, difficulty=DIFFICULTY):
     return True, f"Chain valid ({len(chain) - 1} block + genesis)"
 
 
+def verify_report(chain, difficulty=DIFFICULTY):
+    """[BARU - Checkpoint 8 dan 9] Verifikasi rantai BLOCK DEMI BLOCK untuk ditampilkan di aplikasi.
+    Return dict: valid, first_invalid (index block rusak pertama atau None), reason, blocks=[{index,
+    hash, tx, status, reason}]. status: VALID | TIDAK_VALID | TIDAK_DIPERIKSA (block setelah yang rusak
+    tidak dapat dipercaya karena rantainya sudah terputus)."""
+    blocks, first, reason = [], None, ""
+    if not chain:
+        return {"valid": False, "first_invalid": None, "reason": "rantai kosong", "blocks": []}
+    g = chain[0]
+    g_ok = not (g.index != 0 or g.transactions or g.previous_hash != GENESIS_PREVIOUS_HASH
+                or g.hash != GENESIS_HASH or compute_hash(g) != GENESIS_HASH)
+    blocks.append({"index": 0, "hash": g.hash, "tx": 0, "status": "VALID" if g_ok else "TIDAK_VALID",
+                   "reason": "genesis" if g_ok else "genesis tidak sesuai"})
+    if not g_ok:
+        first, reason = 0, "genesis tidak sesuai"
+    st = ChainState()
+    for i in range(1, len(chain)):
+        b = chain[i]
+        if first is not None:
+            blocks.append({"index": b.index, "hash": b.hash, "tx": len(b.transactions),
+                           "status": "TIDAK_DIPERIKSA", "reason": f"rantai sudah rusak di block {first}"})
+            continue
+        ok, alasan, st2 = validate_block(b, chain[i - 1], st, difficulty)
+        if ok:
+            st = st2
+            blocks.append({"index": b.index, "hash": b.hash, "tx": len(b.transactions),
+                           "status": "VALID", "reason": "hash, previous_hash, Merkle root, PoW, tanda tangan, kontrak OK"})
+        else:
+            first, reason = i, alasan
+            blocks.append({"index": b.index, "hash": b.hash, "tx": len(b.transactions),
+                           "status": "TIDAK_VALID", "reason": alasan})
+    return {"valid": first is None, "first_invalid": first, "reason": reason, "blocks": blocks}
+
+
 # [8] LEDGER: RANTAI + TRANSACTION POOL + KONSENSUS
 #
 # Satu objek Ledger = keadaan satu node: rantai (list Block, mulai dari genesis),
@@ -639,8 +689,29 @@ class Ledger:
         self.pool = []              # transaksi pending (dict), urutan kedatangan
         self.fork_history = []
         self.log = log or _default_log
+        self.on_chain_change = None     # [BARU] callback(ledger) setelah rantai berubah (sinkron basis data)
 
     # ---------- keadaan ----------
+
+    def _chain_changed(self):
+        """[BARU] Dipanggil setiap rantai bertambah/berganti. Basis data state (SQLite) adalah
+        TURUNAN rantai: callback ini membangun ulang tampilannya dari rantai."""
+        if self.on_chain_change is not None:
+            try:
+                self.on_chain_change(self)
+            except Exception as e:      # galat basis data tidak boleh merusak konsensus
+                self.log("DB", f"GAGAL sinkron basis data: {type(e).__name__}: {e}")
+
+    def _log_eksekusi(self, blk):
+        """[BARU - Checkpoint 6] Cetak eksekusi smart contract untuk tiap transaksi di block yang
+        baru masuk rantai: alamat contract, pemanggilan, dan state part setelahnya."""
+        parts = state_of_chain(self.chain).parts
+        for t in blk.transactions:
+            rec = parts.get(t["part_id"], {})
+            self.log("CONTRACT", f"{contract.CONTRACT_ID}@{CONTRACT_ADDRESS[:12]}... dieksekusi di block "
+                                 f"#{blk.index}: {ringkas_panggilan(t)} oleh {t['sender']} -> state "
+                                 f"{t['part_id']}: status={rec.get('status')} pemegang={rec.get('holder')} "
+                                 f"aktif={rec.get('active')} revisi={rec.get('revision')}")
 
     def tip(self):
         with self.lock:
@@ -797,6 +868,8 @@ class Ledger:
                 # semua transaksi pending ikut masuk block).
                 self.log("CHAIN", f"block #{cand.index} masuk rantai lokal; panjang rantai = "
                                   f"{len(self.chain)} block (termasuk genesis), pool pending = {len(self.pool)}")
+                self._log_eksekusi(cand)
+                self._chain_changed()
                 return cand, percobaan, detik
         raise ConsensusRejected("ujung rantai terus berubah saat menambang")
 
@@ -836,6 +909,8 @@ class Ledger:
             # dari peer, supaya penambahan panjang rantai dan pool kosong terlihat di node tujuan.
             self.log("CHAIN", f"panjang rantai = {len(self.chain)} block (termasuk genesis), "
                               f"pool pending = {len(self.pool)}")
+            self._log_eksekusi(blk)
+            self._chain_changed()
             return "ADDED", ""
 
     # ---------- longest-chain rule ----------
@@ -871,6 +946,7 @@ class Ledger:
                 self.chain = blocks
                 self.log("SYNC", f"rantai diperpanjang dari {lp - 1} ke {lq - 1} block")
                 self._prune_pool()
+                self._chain_changed()
                 return {"status": "DIPERPANJANG", "panjang": lq - 1}
 
             # ---- FORK: kedua rantai bercabang setelah block #k-1 ----
@@ -894,6 +970,7 @@ class Ledger:
                     else:
                         dibuang += 1
                 self._prune_pool()
+                self._chain_changed()
                 catatan["tx_dikembalikan"], catatan["tx_dibuang"] = dikembalikan, dibuang
                 self.fork_history.append(catatan)
                 self.cetak_fork(catatan)
@@ -951,6 +1028,7 @@ class Ledger:
                 if check_tx_format(t) is None:
                     self._requeue(t)
             self._prune_pool()
+        self._chain_changed()
         return True, f"{len(blocks) - 1} block dan {len(self.pool)} transaksi pending dimuat"
 
 

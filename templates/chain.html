@@ -1,0 +1,8 @@
+{% extends "base.html" %}{% block body %}
+<h1>Chain ({{ blocks|length - 1 }} block + genesis)</h1>
+{% for b in blocks|reverse %}<div class="card" id="b{{ b.index }}">
+<b>Block #{{ b.index }}</b>{% if b.index == 0 %} (genesis){% else %} &middot; {{ b.timestamp|waktu }} &middot; nonce {{ b.nonce }}{% endif %}
+<div class="mono mut">hash {{ b.hash }}<br>prev {{ b.previous_hash }}<br>merkle {{ b.merkle_root }}</div>
+{% if b.transactions %}<table style="margin-top:6px"><tr><th>tx</th><th>Pengirim</th><th>Pemanggilan</th><th>part_id</th><th>Status</th></tr>
+{% for t in b.transactions %}<tr><td class="mono">{{ t.tx_id[:12] }}</td><td>{{ t.sender }}</td><td>{{ t.method }}{% for k,v in t.args.items() %} {{ k }}={{ v }}{% endfor %}</td><td>{{ t.part_id }}</td><td>{{ t.status }}{% if t.status == 'DEACTIVATED' %} <span class="badge b-bad">penanda tidak aktif</span>{% endif %}</td></tr>{% endfor %}</table>{% endif %}
+</div>{% endfor %}{% endblock %}

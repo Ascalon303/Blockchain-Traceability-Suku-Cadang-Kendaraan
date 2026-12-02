@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block body %}
+<h1>Data suku cadang (keadaan terkini)</h1>
+<p class="mut">Sumber: basis data SQLite yang diturunkan dari rantai. Kolom <b>Block</b> = nomor block tempat data dicatat.
+{% if semua %}<a href="{{ url_for('parts') }}">Sembunyikan data nonaktif</a>{% else %}<a href="{{ url_for('parts', inactive=1) }}">Tampilkan juga data nonaktif</a>{% endif %}
+&middot; <a class="btn sm" href="{{ url_for('part_new') }}">+ Tambah data</a></p>
+<div class="scroll"><table>
+<tr><th>part_id</th><th>Nama</th><th>Kendaraan</th><th>Rute</th><th>Status</th><th>Pemegang</th><th>Block (dibuat / terakhir)</th><th>Aksi</th></tr>
+{% for p in parts %}<tr>
+<td><a href="{{ url_for('part_detail', pid=p.part_id) }}"><b>{{ p.part_id }}</b></a>{% if not p.active %} <span class="badge b-bad">NONAKTIF</span>{% endif %}{% if p.recalled %} <span class="badge b-bad">RECALL</span>{% endif %}</td>
+<td>{{ p.part_name or '(terenkripsi)' }}</td><td>{{ p.vehicle_id or '-' }}</td><td>{{ p.origin or '-' }} &rarr; {{ p.destination or '-' }}</td>
+<td><span class="badge">{{ p.status }}</span></td><td>{{ p.holder }}</td>
+<td><a href="{{ url_for('chain') }}#b{{ p.created_block }}">#{{ p.created_block }}</a> / <a href="{{ url_for('chain') }}#b{{ p.last_block }}">#{{ p.last_block }}</a> <span class="mut">(rev {{ p.revision }})</span></td>
+<td>{% if p.active %}<a class="btn sm sec" href="{{ url_for('part_edit', pid=p.part_id) }}">Ubah</a>
+<form class="inline" method="post" action="{{ url_for('part_deactivate', pid=p.part_id) }}" onsubmit="return confirm('Nonaktifkan {{ p.part_id }}? Data tetap ada di rantai.')"><input type="hidden" name="reason" value="dihapus dari daftar aktif"><input type="hidden" name="sender" value="Produsen"><input type="hidden" name="tambang" value="1"><button class="btn sm red">Nonaktifkan</button></form>{% else %}<span class="mut">jejak di rantai</span>{% endif %}</td>
+</tr>{% else %}<tr><td colspan="8" class="mut">Belum ada data. <a href="{{ url_for('part_new') }}">Tambah data pertama</a>, atau bangun ulang basis data di menu Database.</td></tr>{% endfor %}
+</table></div>{% endblock %}

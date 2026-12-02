@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block body %}
+<h1>Verifikasi chain</h1>
+{% if v %}
+<div class="card">{% if v.valid %}<span class="badge b-valid">CHAIN VALID untuk seluruh block</span> ({{ v.blocks|length - 1 }} block + genesis){% else %}
+<span class="badge b-bad">CHAIN TIDAK VALID</span> block rusak pertama: <b>#{{ v.first_invalid }}</b> &mdash; {{ v.reason }}{% endif %}
+{% if v.dirusak_demo %}<br><span class="mut">Demo: block {{ v.dirusak_demo }} sedang dimanipulasi.</span>{% endif %}
+<form class="inline" method="get" style="margin-left:12px"><button class="btn sm">Verifikasi ulang</button></form></div>
+<div class="scroll"><table><tr><th>Block</th><th>Hash</th><th>Tx</th><th>Status</th><th>Keterangan</th></tr>
+{% for b in v.blocks %}<tr><td>#{{ b.index }}</td><td class="mono">{{ b.hash[:20] }}...</td><td>{{ b.tx }}</td>
+<td>{% if b.status == 'VALID' %}<span class="badge b-valid">VALID</span>{% elif b.status == 'TIDAK_VALID' %}<span class="badge b-bad">TIDAK VALID</span>{% else %}<span class="badge b-skip">TIDAK DIPERIKSA</span>{% endif %}</td><td>{{ b.reason }}</td></tr>{% endfor %}</table></div>
+{% else %}<div class="flash err">{{ galat }}</div>{% endif %}
+<div class="card"><b>Demo manipulasi data pada block lama</b>
+<p class="mut">Mengubah isi transaksi pada block yang sudah ada langsung di memori node ini, tanpa menghitung ulang hash. Verifikasi harus melaporkan block rusak pertama. Status disimpan ke disk dihentikan selama rantai rusak.</p>
+<form method="post" class="inline"><input type="hidden" name="aksi" value="rusak"><input name="index" type="number" min="1" value="1" style="width:90px"> <button class="btn red">Rusak-kan block</button></form>
+<form method="post" class="inline"><input type="hidden" name="aksi" value="pulihkan"><button class="btn sec">Pulihkan block</button></form></div>
+{% endblock %}

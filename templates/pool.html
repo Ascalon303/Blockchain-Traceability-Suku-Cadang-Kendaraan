@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% block body %}
+<h1>Transaction pool ({{ txs|length }} pending)</h1>
+<form method="post"><button class="btn" {{ 'disabled' if not txs }}>Tambang block dari pool</button></form><br>
+<div class="scroll"><table><tr><th>tx_id</th><th>Pengirim</th><th>Pemanggilan kontrak</th><th>part_id</th><th>Status</th><th>Waktu</th></tr>
+{% for t in txs %}<tr><td class="mono">{{ t.tx_id[:16] }}...</td><td>{{ t.sender }}</td><td>{{ t.method }}{% for k,v in t.args.items() %} {{ k }}={{ v }}{% endfor %}</td><td>{{ t.part_id }}</td><td>{{ t.status }}</td><td>{{ t.timestamp|waktu }}</td></tr>{% else %}<tr><td colspan="6" class="mut">Pool kosong.</td></tr>{% endfor %}</table></div>
+{% endblock %}

@@ -19,6 +19,11 @@ python node.py --port 9004 --authors Bengkel     --peers 127.0.0.1:9001 127.0.0.
 - `--peers`: alamat semua node lain (`host:port`). Tiap node harus mengenal semua node lain (full mesh).
 - Nyalakan node bertahap (jeda beberapa detik) supaya pertukaran public key terjadi saat node baru bergabung.
 
+## 2b. Aplikasi web (revisi 7)
+Setelah node menyala: `python web_app.py --node 127.0.0.1:9001 --port 5000`, lalu buka `http://127.0.0.1:5000`
+(`pip install -r requirements.txt` memasang flask). Panduan demo 12 checkpoint, pemetaan CRUD, dan
+keterbatasan ada di **`PANDUAN_DEMO_CHECKPOINT.md`**. Uji otomatis: `python uji_web.py`.
+
 ## 3. Menu console
 ```
 1) Buat transaksi baru (ditandatangani -> pool -> disiarkan)

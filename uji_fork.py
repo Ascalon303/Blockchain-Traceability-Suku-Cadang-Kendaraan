@@ -17,12 +17,12 @@ from uji_util import Node, cek
 
 PA, PB = 9111, 9112
 A = Node("A", PA, ["Produsen", "Distributor"])
-B = Node("B", PB, ["Dealer"])
+B = Node("B", PB, ["Produsen"])     # key Produsen disalin dari A (lihat salin_key)
 try:
     print("== 1. Dua node tanpa peer, masing-masing 1 block berbeda ==")
-    A.start(); B.start()
+    A.start(); B.salin_key(A, "Produsen"); B.start()
     A.buat_tx("Produsen", "SP-1", "PRODUCED"); A.tambang()
-    B.buat_tx("Dealer", "SP-2", "PRODUCED"); B.tambang()
+    B.buat_tx("Produsen", "SP-2", "PRODUCED"); B.tambang()
     cek("A=1 block, B=1 block, ujung berbeda",
         A.status()["jumlah_block"] == 1 and B.status()["jumlah_block"] == 1
         and A.status()["ujung_hash"] != B.status()["ujung_hash"])

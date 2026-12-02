@@ -19,20 +19,24 @@ Prinsip yang dijaga modul ini:
     seluruh transaksi di rantai oleh core (ChainState.apply -> apply() di sini).
   - MURNI: check() tidak mengubah apa pun; apply() hanya mengubah `parts` yang diberikan.
 
-Tiga kelompok aturan dalam satu kontrak:
+Empat kelompok aturan dalam satu kontrak:
   1. Siklus + hak akses : produce -> ship -> receive -> install, tiap metode hanya
                           boleh dipanggil aktor tertentu.
   2. Serah terima       : ship mencatat penerima (recipient); receive hanya sah dari
                           aktor penerima itu.
   3. Garansi + recall   : install memulai masa garansi (dari timestamp block);
                           recall (Produsen) memblokir kelanjutan siklus part itu.
+  4. Ubah + nonaktifkan : (v1.1, pemetaan CRUD ke blockchain) update mengubah data part
+                          sebagai block BARU; deactivate = SOFT DELETE (part ditandai
+                          tidak aktif, block lama tidak pernah dihapus). Keduanya hanya
+                          oleh produsen part dan ditolak setelah part terpasang (INSTALLED).
 
 Versi kontrak (CONTRACT_VERSION) ikut ditandatangani di tiap transaksi; node menolak
 versi yang tidak dikenalnya, sehingga semua node dipastikan menjalankan aturan yang sama.
 """
 
 CONTRACT_ID = "traceability"
-CONTRACT_VERSION = "1.0"
+CONTRACT_VERSION = "1.1"
 
 WARRANTY_DAYS = 365
 WARRANTY_SECONDS = WARRANTY_DAYS * 24 * 3600     # masa garansi sejak instalasi
@@ -42,13 +46,17 @@ ARG_MAX_LEN = 200                                # batas panjang nilai argumen
 RECEIVERS = ("Dealer", "Bengkel")
 
 # Daftar metode: siapa yang boleh memanggil (roles), status hasil, dan argumen wajib.
-# Status "RECALLED" hanya label transaksi; status siklus part pada state tidak berubah.
+# Status "RECALLED", "UPDATED", "DEACTIVATED" hanya label transaksi; status siklus part
+# pada state tidak berubah.
 METHODS = {
     "produce": {"roles": ("Produsen",),    "status": "PRODUCED",  "args": ()},
     "ship":    {"roles": ("Distributor",), "status": "SHIPPED",   "args": ("recipient",)},
     "receive": {"roles": RECEIVERS,        "status": "RECEIVED",  "args": ()},
     "install": {"roles": ("Bengkel",),     "status": "INSTALLED", "args": ()},
     "recall":  {"roles": ("Produsen",),    "status": "RECALLED",  "args": ("reason",)},
+    # --- v1.1: Update dan Delete (soft delete) pada pemetaan CRUD -> blockchain ---
+    "update":     {"roles": ("Produsen",), "status": "UPDATED",     "args": ("reason",)},
+    "deactivate": {"roles": ("Produsen",), "status": "DEACTIVATED", "args": ("reason",)},
 }
 
 METHOD_FOR_STATUS = {m["status"]: name for name, m in METHODS.items()}
@@ -79,6 +87,9 @@ def new_record(producer):
         "status": "PRODUCED", "producer": producer, "holder": producer, "recipient": None,
         "installed_at": None, "warranty_until": None,
         "recalled": False, "recall_reason": None, "recalled_at": None,
+        # v1.1: CRUD. active=False = soft delete (data tetap ada di rantai).
+        "active": True, "deactivated_at": None, "deactivate_reason": None,
+        "revision": 1, "created_at": None, "updated_at": None,
     }
 
 
@@ -121,6 +132,20 @@ def check(tx, parts):
     if rec is None:
         return False, f"{PREFIX}part '{part_id}' belum ada (belum diproduksi)"
 
+    # --- 4. soft delete: part yang sudah dinonaktifkan tidak dapat diubah lagi oleh metode apa pun ---
+    if not rec["active"]:
+        return False, (f"{PREFIX}part '{part_id}' sudah dinonaktifkan (soft delete "
+                       f"alasan: {rec['deactivate_reason']}); {method} diblokir")
+
+    # --- 4. update / deactivate: hanya produsen part, dan hanya sebelum terpasang ---
+    if method in ("update", "deactivate"):
+        if rec["producer"] != sender:
+            return False, f"{PREFIX}{method} hanya boleh oleh produsen part ('{rec['producer']}')"
+        if rec["status"] == "INSTALLED":
+            return False, (f"{PREFIX}{method} ditolak: part '{part_id}' sudah terpasang (INSTALLED), "
+                           f"datanya dikunci demi jejak garansi")
+        return True, ""
+
     # --- 3. recall ---
     if method == "recall":
         if rec["recalled"]:
@@ -159,9 +184,17 @@ def apply(tx, parts, block_time):
     method, part_id, sender = tx["method"], tx["part_id"], tx["sender"]
     if method == "produce":
         parts[part_id] = new_record(sender)
+        parts[part_id]["created_at"] = parts[part_id]["updated_at"] = block_time
         return
     rec = parts[part_id]
-    if method == "ship":
+    rec["updated_at"] = block_time
+    if method == "update":
+        rec["revision"] += 1
+    elif method == "deactivate":
+        rec["active"] = False
+        rec["deactivate_reason"] = tx["args"]["reason"]
+        rec["deactivated_at"] = block_time
+    elif method == "ship":
         rec["status"], rec["holder"], rec["recipient"] = "SHIPPED", sender, tx["args"]["recipient"]
     elif method == "receive":
         rec["status"], rec["holder"] = "RECEIVED", sender

@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block body %}
+<h1>Jaringan node</h1>
+<div class="scroll"><table><tr><th>Node</th><th>Aktor</th><th>Block</th><th>Ujung rantai</th><th>Pool</th><th>Chain valid</th><th>Alamat contract</th><th>Sama dengan node ini</th></tr>
+{% for r in baris %}<tr><td>{{ r.alamat }}</td>
+{% if r.ok %}<td>{{ r.s.aktor_lokal|join(', ') }}</td><td>{{ r.s.jumlah_block }}</td><td class="mono">{{ r.s.ujung_hash[:14] }}...</td><td>{{ r.s.pool }}</td>
+<td>{% if r.s.chain_valid %}<span class="badge b-valid">VALID</span>{% else %}<span class="badge b-bad">TIDAK</span>{% endif %}</td><td class="mono">{{ r.s.alamat_kontrak[:14] }}...</td>
+<td>{% if r.s.ujung_hash == self_status.ujung_hash %}<span class="badge b-valid">sama</span>{% else %}<span class="badge b-bad">BEDA (perlu resolve)</span>{% endif %}</td>
+{% else %}<td colspan="7"><span class="badge b-bad">MATI / tidak terjangkau</span> {{ r.galat }}</td>{% endif %}</tr>{% endfor %}</table></div>
+<div class="card"><b>Sinkronisasi</b>
+<form method="post" class="inline"><input type="hidden" name="aksi" value="resolve"><button class="btn">Sinkron + resolve fork dengan semua peer</button></form>
+<form method="post" class="inline"><input type="hidden" name="aksi" value="peer"><input name="peer" placeholder="host:port" style="width:180px"> <button class="btn sec">Tambah peer</button></form>
+<p class="mut">Node yang sempat mati menyusul lewat resolve (rantai sah yang lebih panjang menang).</p></div>
+<div class="card"><b>Demo penolakan block tidak sah</b>
+<p class="mut">Node ini membuat block yang tampak sah tetapi <b>tanpa proof of work valid</b>, lalu mengirimnya ke semua peer. Peer harus menolaknya; block tidak masuk ke rantai mana pun.</p>
+<form method="post"><input type="hidden" name="aksi" value="serang"><button class="btn red">Kirim block tanpa PoW ke peer</button></form></div>
+{% endblock %}

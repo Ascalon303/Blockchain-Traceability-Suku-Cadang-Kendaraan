@@ -1,0 +1,17 @@
+{% extends "base.html" %}{% block body %}
+<h1>{% if mode == 'new' %}Tambah suku cadang (Create){% else %}Ubah data {{ p.part_id }} (Update){% endif %}</h1>
+<div class="card"><form method="post">
+<div class="row">
+<div><label>Pengirim (aktor yang menandatangani)</label><select name="sender">{% for a in aktor %}<option {{ 'selected' if a=='Produsen' }}>{{ a }}</option>{% endfor %}</select></div>
+{% if mode == 'new' %}<div><label>part_id</label><input name="part_id" required maxlength="64" placeholder="SP-001"></div>{% endif %}
+<div><label>Nama suku cadang</label><input name="part_name" required maxlength="200" value="{{ p.part_name or '' }}"></div>
+<div><label>Kendaraan (vehicle_id)</label><input name="vehicle_id" required maxlength="200" value="{{ p.vehicle_id or '' }}"></div>
+<div><label>Asal (origin)</label><input name="origin" required maxlength="200" value="{{ p.origin or 'Produsen' }}"></div>
+<div><label>Tujuan (destination)</label><input name="destination" required maxlength="200" value="{{ p.destination or 'Distributor' }}"></div>
+{% if mode == 'edit' %}<div><label>Alasan perubahan</label><input name="reason" required maxlength="200" placeholder="mis. koreksi nama"></div>{% endif %}
+</div>
+<label style="font-weight:400"><input type="checkbox" name="tambang" value="1" checked> Langsung tambang block setelah transaksi masuk pool</label>
+<p class="mut">Transaksi ditandatangani dengan private key aktor, dikirim ke pool node, lalu ditambang (PoW). Data lama {% if mode=='edit' %}<b>tidak ditimpa</b>: perubahan menjadi block baru.{% else %}tidak ada; ini data baru.{% endif %}
+Pelanggaran aturan kontrak akan ditolak beserta alasannya.</p>
+<button class="btn">{{ 'Simpan sebagai transaksi' if mode=='new' else 'Kirim perubahan' }}</button> <a class="btn sec" href="{{ url_for('parts') }}">Batal</a>
+</form></div>{% endblock %}

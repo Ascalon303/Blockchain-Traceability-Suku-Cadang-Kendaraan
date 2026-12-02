@@ -78,6 +78,17 @@ Tiga kelompok aturan dalam satu kontrak.
 
 Semua alasan penolakan dari kontrak diawali `kontrak: ` sehingga mudah dikenali di log dan respons.
 
+## 4b. Revisi 7 -- kontrak v1.1: Update dan Delete (pemetaan CRUD)
+
+| Metode | Boleh dipanggil | Argumen | Prasyarat | Efek |
+|---|---|---|---|---|
+| `update` | Produsen (produsen part itu) | `reason` | part ada, aktif, belum `INSTALLED` | `revision` naik; detail baru ada di envelope; block lama tetap |
+| `deactivate` | Produsen (produsen part itu) | `reason` | part ada, aktif, belum `INSTALLED` | **soft delete**: `active` = false, alasan dan waktu dicatat; semua metode lain untuk part itu diblokir |
+
+Status transaksi `UPDATED` dan `DEACTIVATED` hanya label; status siklus part tidak berubah. Versi kontrak naik ke
+`1.1` (ikut alamat contract). Alamat contract = `0x` + 40 hex pertama SHA-256(id|versi|hash kode `kontrak_traceability.py`),
+dicetak saat node start (`[CONTRACT] DEPLOY ...`) dan pada `GET /contract`, `GET /status`.
+
 ## 5. World state (catatan tiap part)
 
 | Field | Arti |

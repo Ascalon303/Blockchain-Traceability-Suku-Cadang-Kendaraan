@@ -67,17 +67,25 @@ import socketserver
 import threading
 import time
 import hashlib      # [BARU] dipakai cetak_identitas untuk sidik jari (SHA-256) public key
-from urllib.parse import unquote
+import uuid         # [BARU] id unik untuk transaksi pada demo block palsu
+from urllib.parse import parse_qs, unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 import kontrak_traceability as contract       # smart contract (aturan siklus, hak akses, serah terima, garansi, recall)
+from state_db import StateDB                  # [BARU - C.3] basis data SQLite turunan rantai
 from blockchain_core_traceability_suku_cadang_kendaraan import (
     AUTHOR_KEYS,
     AUTHORIZED_ACTORS,
+    CONTRACT_ADDRESS,
+    CONTRACT_CODE_HASH,
     DIFFICULTY,
+    Block,
+    compute_hash,
+    read_transaction_details,
+    verify_report,
     MAX_TX_PER_BLOCK,
     PUBLIC_KEY_REGISTRY,
     ConsensusRejected,
@@ -200,6 +208,10 @@ def simpan_state(ledger, path):
     """Simpan rantai, pool, dan public key ke JSON secara ATOMIK (tulis file
     sementara lalu os.replace) supaya file tidak rusak bila proses mati di tengah."""
     with ledger.lock:
+        ok, alasan = ledger.validate()
+        if not ok:      # [BARU] rantai di memori rusak (mis. demo manipulasi): jangan menimpa berkas yang sehat
+            print(f"[NODE] state TIDAK disimpan: rantai di memori tidak valid ({alasan})")
+            return
         data = {"version": 3, "chain": ledger.chain_dicts(), "pool": ledger.pool_snapshot()}
     data["public_keys"] = semua_key_publik()
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -272,6 +284,15 @@ RUTE_HTTP = {
     "GET_STATUS":      ("GET",  "/status"),
     "GET_CONTRACT":    ("GET",  "/contract"),         # smart contract
     "GET_PARTS":       ("GET",  "/parts"),            # world state kontrak
+    # --- [BARU] aplikasi web: basis data SQLite, verifikasi, demo serangan ---
+    "GET_DB_PARTS":    ("GET",  "/db/parts"),         # ?inactive=1 untuk ikut menampilkan data nonaktif
+    "GET_DB_STATUS":   ("GET",  "/db/status"),
+    "WIPE_DB":         ("POST", "/db/wipe"),          # kosongkan basis data (rantai tidak disentuh)
+    "REBUILD_DB":      ("POST", "/db/rebuild"),       # bangun ulang basis data dari rantai
+    "GET_VERIFY":      ("GET",  "/verify"),           # verifikasi rantai block demi block
+    "DEMO_TAMPER":     ("POST", "/demo/tamper"),      # {"index":N} rusak-kan block N di memori node ini
+    "DEMO_RESTORE":    ("POST", "/demo/restore"),     # pulihkan block yang dirusak demo
+    "DEMO_FORGE":      ("POST", "/demo/forge-block"), # kirim block TANPA PoW valid ke semua peer
 }
 _TIPE_DARI_RUTE = {rute: tipe for tipe, rute in RUTE_HTTP.items()}
 _PATH_DIKENAL = {path for _, path in RUTE_HTTP.values()}
@@ -355,8 +376,14 @@ class NodeHandler(BaseHTTPRequestHandler):
         if tipe is None and metode == "GET" and path.startswith("/parts/"):
             tipe = "GET_PART"                        # GET /parts/<part_id>
             tambahan = {"part_id": unquote(path[len("/parts/"):])}
+        if tipe is None and metode == "GET" and path.startswith("/db/parts/"):
+            tipe = "GET_DB_PART"                     # [BARU] GET /db/parts/<part_id> (baris + riwayat)
+            tambahan = {"part_id": unquote(path[len("/db/parts/"):])}
+        if metode == "GET":                          # [BARU] query string -> msg["query"]
+            q = parse_qs(urlsplit(self.path).query)
+            tambahan["query"] = {k: v[0] for k, v in q.items()}
         if tipe is None:
-            if path in _PATH_DIKENAL or path.startswith("/parts/"):
+            if path in _PATH_DIKENAL or path.startswith("/parts/") or path.startswith("/db/parts/"):
                 return self._balas(405, {"type": "ERROR",
                                          "reason": f"metode {metode} tidak didukung untuk {path}"})
             return self._balas(404, {"type": "ERROR", "reason": f"endpoint tidak dikenal: {path}"})
@@ -632,6 +659,68 @@ def mine_and_broadcast(ledger, peers, owned_authors, max_tx=MAX_TX_PER_BLOCK):
     return blk, percobaan, detik
 
 
+# ---------- [BARU] basis data state dan demo serangan ----------
+
+def _db_counts(ledger):
+    db = getattr(ledger, "state_db", None)
+    return db.counts() if db is not None else None
+
+
+def bangun_ulang_db(ledger):
+    """Bangun ulang SQLite dari rantai. Hanya dari rantai yang VALID (basis data turunan tidak
+    boleh dibangun dari rantai rusak). Return (ok, ringkasan atau alasan)."""
+    db = ledger.state_db
+    with ledger.lock:
+        ok, alasan = ledger.validate()
+        if not ok:
+            ledger.log("DB", f"TIDAK dibangun ulang: rantai tidak valid ({alasan})")
+            return False, f"rantai tidak valid ({alasan}); basis data tidak dibangun dari rantai rusak"
+        ringkas = db.rebuild(list(ledger.chain))
+    ledger.log("DB", f"dibangun ulang dari rantai: {ringkas['blocks']} block -> {ringkas['parts']} part "
+                     f"({ringkas['aktif']} aktif, {ringkas['nonaktif']} nonaktif), {ringkas['riwayat']} baris riwayat")
+    return True, ringkas
+
+
+def demo_blok_palsu(ledger, peers, owned_authors):
+    """[Checkpoint 12] Bentuk block yang tampak sah (menyambung ke ujung rantai, transaksi bertanda
+    tangan benar) tetapi TANPA proof of work yang valid, lalu kirim ke semua peer lewat POST /blocks.
+    Block TIDAK dimasukkan ke rantai node ini. Return status penolakan tiap peer."""
+    if not owned_authors:
+        return {"type": "REJECT", "reason": "node ini tidak memegang aktor, tidak bisa membuat transaksi bertanda tangan"}
+    if not peers:
+        return {"type": "REJECT", "reason": "node ini belum punya peer"}
+    sender = "Produsen" if "Produsen" in owned_authors else owned_authors[0]
+    tx = make_transaction(sender, "FORGE-" + uuid.uuid4().hex[:6], "Block Palsu", "-", "-", "-",
+                          method="produce" if sender == "Produsen" else "install")
+    with ledger.lock:
+        tip = ledger.chain[-1]
+    blk = Block(tip.index + 1, [tx], tip.hash)
+    blk.nonce = 0
+    while True:                                   # cari nonce yang TIDAK memenuhi difficulty
+        blk.hash = compute_hash(blk)
+        if not blk.hash.startswith(DIFFICULTY):
+            break
+        blk.nonce += 1
+    d = block_to_dict(blk)
+    print(f"[SERANGAN] block palsu #{blk.index} dibuat TANPA proof of work (nonce={blk.nonce}, "
+          f"hash={blk.hash[:16]}... tidak diawali {DIFFICULTY!r}); dikirim ke {len(_daftar_peer(peers))} peer")
+    hasil = []
+    for h, p in _daftar_peer(peers):
+        try:
+            conn = http.client.HTTPConnection(h, p, timeout=10)
+            conn.request("POST", "/blocks", body=json.dumps({"block": d}).encode("utf-8"),
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            balasan = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            hasil.append({"peer": f"{h}:{p}", "http_status": resp.status,
+                          "diterima": balasan.get("type") == "OK", "alasan": balasan.get("reason", balasan.get("status"))})
+            print(f"[SERANGAN] {h}:{p} menjawab HTTP {resp.status}: {balasan.get('reason', balasan.get('status'))}")
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            hasil.append({"peer": f"{h}:{p}", "http_status": None, "diterima": False, "alasan": f"tidak terjangkau ({e})"})
+    return {"type": "OK", "index": blk.index, "nonce": blk.nonce, "hash": blk.hash, "hasil": hasil}
+
+
 # ---------- logika pesan (bebas transport) ----------
 
 # Validasi field teks dari klien: harus string dengan panjang 1 sampai FIELD_TEKS_MAX.
@@ -783,11 +872,76 @@ def handle_message(msg: dict, ledger, peers=None, owned_authors=None) -> dict:
         return {"type": "STATUS", "aktor_lokal": list(owned_authors), "jumlah_block": ledger.panjang(),
                 "ujung_hash": ledger.tip().hash, "pool": len(ledger.pool_snapshot()),
                 "peers": [f"{h}:{p}" for h, p in _daftar_peer(peers)], "difficulty": DIFFICULTY,
-                "kontrak": f"{contract.CONTRACT_ID} v{contract.CONTRACT_VERSION}", "chain_valid": ok}
+                "kontrak": f"{contract.CONTRACT_ID} v{contract.CONTRACT_VERSION}", "chain_valid": ok,
+                "alamat_kontrak": CONTRACT_ADDRESS, "db": _db_counts(ledger)}
 
     # Smart contract: deskripsi kontrak dan world state (hanya baca).
     if mtype == "GET_CONTRACT":
-        return dict(contract.describe(), type="CONTRACT")
+        return dict(contract.describe(), type="CONTRACT", address=CONTRACT_ADDRESS, code_hash=CONTRACT_CODE_HASH)
+
+    # ---- [BARU] basis data SQLite (turunan rantai) ----
+    if mtype in ("GET_DB_PARTS", "GET_DB_PART", "GET_DB_STATUS", "WIPE_DB", "REBUILD_DB"):
+        db = getattr(ledger, "state_db", None)
+        if db is None:
+            return {"type": "ERROR", "reason": "node ini tidak memakai basis data state", "http_status": 503}
+        if mtype == "GET_DB_PARTS":
+            semua = (msg.get("query") or {}).get("inactive") == "1"
+            return {"type": "DB_PARTS", "parts": db.list_parts(include_inactive=semua)}
+        if mtype == "GET_DB_PART":
+            pid = msg.get("part_id")
+            row = db.get_part(pid)
+            if row is None:
+                return {"type": "ERROR", "reason": f"part '{pid}' tidak ada di basis data", "http_status": 404}
+            return {"type": "DB_PART", "part": row, "history": db.history(pid)}
+        if mtype == "GET_DB_STATUS":
+            return {"type": "DB_STATUS", "db": db.counts()}
+        if mtype == "WIPE_DB":
+            sebelum = db.counts()
+            db.wipe()
+            print(f"[DB] basis data DIKOSONGKAN (sebelumnya {sebelum['parts']} part, {sebelum['riwayat']} riwayat); rantai TIDAK disentuh")
+            return {"type": "OK", "sebelum": sebelum, "sesudah": db.counts()}
+        if mtype == "REBUILD_DB":
+            ok, ringkas = bangun_ulang_db(ledger)
+            if not ok:
+                return {"type": "REJECT", "reason": ringkas}
+            return {"type": "OK", "ringkasan": ringkas, "db": db.counts()}
+
+    if mtype == "GET_VERIFY":
+        with ledger.lock:
+            laporan = verify_report(ledger.chain)
+        laporan["dirusak_demo"] = sorted(getattr(ledger, "tamper_backup", {}))
+        return dict(laporan, type="VERIFY")
+
+    # ---- [BARU] demo manipulasi dan serangan (hanya untuk lab/demo) ----
+    if mtype == "DEMO_TAMPER":
+        idx = msg.get("index")
+        if not isinstance(idx, int) or isinstance(idx, bool):
+            return {"type": "REJECT", "reason": "index harus bilangan bulat"}
+        with ledger.lock:
+            if not (1 <= idx < len(ledger.chain)):
+                return {"type": "REJECT", "reason": f"block {idx} tidak ada (rentang 1..{len(ledger.chain) - 1})"}
+            bak = ledger.__dict__.setdefault("tamper_backup", {})
+            if idx in bak:
+                return {"type": "REJECT", "reason": f"block {idx} sudah dirusak"}
+            tx = ledger.chain[idx].transactions[0]
+            bak[idx] = tx["part_id"]
+            tx["part_id"] = tx["part_id"] + "-X"
+        print(f"[MANIPULASI] data block #{idx} DIUBAH langsung di memori node ini "
+              f"(part_id {bak[idx]!r} -> {tx['part_id']!r}); hash block TIDAK dihitung ulang")
+        return {"type": "OK", "index": idx, "asli": bak[idx], "diubah": tx["part_id"]}
+
+    if mtype == "DEMO_RESTORE":
+        with ledger.lock:
+            bak = getattr(ledger, "tamper_backup", {})
+            for idx, asli in list(bak.items()):
+                ledger.chain[idx].transactions[0]["part_id"] = asli
+            dipulihkan = sorted(bak)
+            bak.clear()
+        print(f"[MANIPULASI] block {dipulihkan} dipulihkan ke isi asli")
+        return {"type": "OK", "dipulihkan": dipulihkan}
+
+    if mtype == "DEMO_FORGE":
+        return demo_blok_palsu(ledger, peers, owned_authors)
 
     if mtype == "GET_PARTS":
         return {"type": "PARTS", "parts": ledger.parts_info()}
@@ -864,8 +1018,19 @@ def run_node(host, port, owned_authors, peers, data_dir):
         load_or_create_keys(author, data_dir)
         cetak_identitas(author, data_dir)      # [BARU - CP 1] tampilkan identitas aktor
 
+    # [BARU - Checkpoint 6] kontrak "dideploy" di node ini: alamat diturunkan dari id+versi+hash kode
+    print(f"[CONTRACT] DEPLOY {contract.CONTRACT_ID} v{contract.CONTRACT_VERSION} -> alamat contract {CONTRACT_ADDRESS}")
+    print(f"[CONTRACT]   hash kode={CONTRACT_CODE_HASH[:16]}...; metode: {', '.join(contract.METHODS)}")
+
+    # [BARU - C.3] basis data SQLite turunan rantai; disinkronkan tiap rantai berubah
+    os.makedirs(data_dir, exist_ok=True)
+    ledger.state_db = StateDB(os.path.join(data_dir, "state.db"),
+                              lambda tx: read_transaction_details(tx) if tx["sender"] in AUTHOR_KEYS else None)
+    ledger.on_chain_change = lambda L: bangun_ulang_db(L)
+
     state_file = os.path.join(data_dir, "chain.json")    # di Docker: ikut volume ./data/nodeX
     muat_state(ledger, state_file)
+    bangun_ulang_db(ledger)                              # pastikan DB sesuai rantai yang dimuat
     threading.Thread(target=autosave, args=(ledger, state_file), daemon=True).start()
 
     srv = buat_server(host, port, ledger, peers, owned_authors)

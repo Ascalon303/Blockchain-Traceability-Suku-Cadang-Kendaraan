@@ -26,7 +26,8 @@ def ledger_baru():
 
 
 def tx(sender, part, status, nama="Filter Oli"):
-    return core.make_transaction(sender, part, nama, "Produsen", "Dealer", "VH-1", status)
+    args = {"recipient": "Dealer"} if status == "SHIPPED" else None     # kontrak: ship wajib menyebut penerima
+    return core.make_transaction(sender, part, nama, "Produsen", "Dealer", "VH-1", status, args=args)
 
 
 for a in core.ACTOR_ORDER:
@@ -139,9 +140,9 @@ print("== 7. Longest-chain rule dan fork ==")
 A, B = ledger_baru(), ledger_baru()
 A.add_to_pool(tx("Produsen", "SP-A", "PRODUCED")); A.mine_pending()
 A.add_to_pool(tx("Distributor", "SP-A", "SHIPPED")); A.mine_pending()
-B.add_to_pool(tx("Dealer", "SP-B", "PRODUCED")); B.mine_pending()
-B.add_to_pool(tx("Dealer", "SP-B", "SHIPPED")); B.mine_pending()
-B.add_to_pool(tx("Bengkel", "SP-B", "RECEIVED")); B.mine_pending()
+B.add_to_pool(tx("Produsen", "SP-B", "PRODUCED")); B.mine_pending()
+B.add_to_pool(tx("Distributor", "SP-B", "SHIPPED")); B.mine_pending()
+B.add_to_pool(tx("Dealer", "SP-B", "RECEIVED")); B.mine_pending()
 cek("A punya 2 block, B punya 3 block (rantai berbeda sejak genesis)", A.panjang() == 2 and B.panjang() == 3)
 r = A.consider_chain(B.chain_dicts())
 cek("A mengganti rantainya dengan rantai B yang lebih panjang", r["status"] == "GANTI" and A.panjang() == 3, str(r.get("status")))

@@ -1,0 +1,22 @@
+{% extends "base.html" %}{% block body %}
+<h1>Beranda</h1>
+{% if not s %}<div class="flash err">Node tidak terjangkau: {{ galat }}. Jalankan <code>python node.py --port 9001 --authors Produsen Distributor ...</code> lebih dulu.</div>{% else %}
+<div class="card"><table>
+<tr><th style="width:230px">Aktor di node ini</th><td>{{ s.aktor_lokal|join(', ') or '(tidak ada)' }}</td></tr>
+<tr><th>Jumlah block (tanpa genesis)</th><td>{{ s.jumlah_block }}</td></tr>
+<tr><th>Transaksi di pool</th><td>{{ s.pool }}</td></tr>
+<tr><th>Ujung rantai (hash)</th><td class="mono">{{ s.ujung_hash }}</td></tr>
+<tr><th>Chain valid</th><td>{% if s.chain_valid %}<span class="badge b-valid">VALID</span>{% else %}<span class="badge b-bad">TIDAK VALID</span>{% endif %}</td></tr>
+<tr><th>Difficulty (PoW)</th><td class="mono">{{ s.difficulty }}</td></tr>
+<tr><th>Smart contract</th><td>{{ s.kontrak }} &middot; alamat <span class="mono">{{ s.alamat_kontrak }}</span></td></tr>
+<tr><th>Peer</th><td>{{ s.peers|join(', ') or '(belum ada)' }}</td></tr>
+<tr><th>Basis data SQLite</th><td>{% if s.db %}{{ s.db.aktif }} aktif / {{ s.db.nonaktif }} nonaktif, {{ s.db.riwayat }} baris riwayat{% endif %}</td></tr>
+</table></div>
+<div class="card"><b>Pemetaan CRUD &rarr; blockchain</b><table style="margin-top:8px">
+<tr><th>Operasi</th><th>Di aplikasi ini</th></tr>
+<tr><td>Create</td><td>Form <a href="{{ url_for('part_new') }}">Tambah</a>: transaksi <code>produce</code> bertanda tangan &rarr; pool &rarr; ditambang menjadi block</td></tr>
+<tr><td>Read</td><td><a href="{{ url_for('parts') }}">Data</a>: keadaan terkini (SQLite) + nomor block; halaman detail memuat <b>riwayat</b> dari rantai</td></tr>
+<tr><td>Update</td><td>Tombol Ubah (<code>update</code>) dan tombol status (<code>ship/receive/install/recall</code>): selalu block BARU, nilai lama tetap di rantai</td></tr>
+<tr><td>Delete</td><td>Tombol Nonaktifkan (<code>deactivate</code>): <i>soft delete</i>, tidak ada block yang dihapus</td></tr>
+</table></div>{% endif %}
+{% endblock %}

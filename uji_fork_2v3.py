@@ -18,15 +18,15 @@ from uji_util import Node, cek, http_req
 
 PA, PB = 9121, 9122
 A = Node("A", PA, ["Produsen", "Distributor"])
-B = Node("B", PB, ["Dealer", "Bengkel"])
+B = Node("B", PB, ["Produsen", "Distributor", "Dealer"])   # key Produsen/Distributor disalin dari A
 try:
     print("== 1. Dua node tanpa peer; A menambang 2 block, B menambang 3 block ==")
-    A.start(); B.start()
+    A.start(); B.salin_key(A, "Produsen"); B.salin_key(A, "Distributor"); B.start()
     A.buat_tx("Produsen", "SP-A", "PRODUCED"); A.tambang()
     A.buat_tx("Distributor", "SP-A", "SHIPPED"); A.tambang()
-    B.buat_tx("Dealer", "SP-B", "PRODUCED"); B.tambang()
-    B.buat_tx("Dealer", "SP-B", "SHIPPED"); B.tambang()
-    B.buat_tx("Bengkel", "SP-B", "RECEIVED"); B.tambang()
+    B.buat_tx("Produsen", "SP-B", "PRODUCED"); B.tambang()
+    B.buat_tx("Distributor", "SP-B", "SHIPPED"); B.tambang()
+    B.buat_tx("Dealer", "SP-B", "RECEIVED"); B.tambang()
     sa, sb = A.status(), B.status()
     cek("A punya 2 block, B punya 3 block", sa["jumlah_block"] == 2 and sb["jumlah_block"] == 3)
     cek("rantai A dan B berbeda (ujung berbeda)", sa["ujung_hash"] != sb["ujung_hash"])

@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block body %}
+<h1>Basis data (SQLite) &mdash; turunan rantai</h1>
+<div class="card">{% if db %}File <code>{{ db.file }}</code><br>part: <b>{{ db.parts }}</b> ({{ db.aktif }} aktif, {{ db.nonaktif }} nonaktif) &middot; baris riwayat: <b>{{ db.riwayat }}</b> &middot; ujung rantai yang tercermin: {{ db.tip_index if db.tip_index is not none else '(kosong)' }}
+{% else %}<span class="mut">Basis data tidak tersedia.</span>{% endif %}
+<p class="mut">Rantai adalah sumber kebenaran; basis data hanya tampilan. Kosongkan lalu bangun ulang untuk membuktikan keadaan dapat dipulihkan dari rantai. Pembangunan ulang ditolak bila rantai tidak valid.</p>
+<form method="post" class="inline" onsubmit="return confirm('Kosongkan basis data? Rantai tidak disentuh.')"><input type="hidden" name="aksi" value="kosongkan"><button class="btn red">1. Kosongkan basis data</button></form>
+<form method="post" class="inline"><input type="hidden" name="aksi" value="bangun"><button class="btn">2. Bangun ulang dari chain</button></form>
+<a class="btn sec" href="{{ url_for('parts') }}">Lihat daftar data</a></div>
+<h2>Isi tabel parts (termasuk nonaktif)</h2>
+<div class="scroll"><table><tr><th>part_id</th><th>nama</th><th>status</th><th>aktif</th><th>block dibuat/terakhir</th><th>revisi</th></tr>
+{% for p in parts %}<tr><td>{{ p.part_id }}</td><td>{{ p.part_name or '-' }}</td><td>{{ p.status }}</td><td>{{ p.active|nilai }}</td><td>#{{ p.created_block }} / #{{ p.last_block }}</td><td>{{ p.revision }}</td></tr>{% else %}<tr><td colspan="6" class="mut">(kosong)</td></tr>{% endfor %}</table></div>
+{% endblock %}
