@@ -49,7 +49,6 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import kontrak_traceability as contract      # smart contract: aturan siklus, hak akses, serah terima, garansi, recall
-import re
 
 
 # [BARU - Checkpoint 6] ALAMAT CONTRACT. Kontrak dipasang ("dideploy") di tiap node; alamatnya
